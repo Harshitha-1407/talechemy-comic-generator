@@ -25,3 +25,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Python and local Talechemy data
+__pycache__/
+*.py[cod]
+.venv/
+flask_app/instance/

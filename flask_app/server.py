@@ -1,0 +1,1173 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from flask import Flask, abort, jsonify, make_response, render_template, request, send_file, send_from_directory, session, url_for
+from werkzeug.exceptions import HTTPException
+from werkzeug.utils import secure_filename
+
+from database import connect, init_database
+
+ROOT = Path(__file__).resolve().parent
+INSTANCE = ROOT / "instance"
+INSTANCE.mkdir(parents=True, exist_ok=True)
+
+
+def load_session_secret() -> str:
+    configured = os.environ.get("FLASK_SECRET_KEY")
+    if configured:
+        return configured
+    secret_path = INSTANCE / ".session-secret"
+    try:
+        descriptor = os.open(secret_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return secret_path.read_text(encoding="utf-8").strip()
+    secret = secrets.token_urlsafe(48)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as secret_file:
+        secret_file.write(secret)
+    return secret
+
+
+app = Flask(__name__, template_folder="templates", static_folder="static", instance_path=str(INSTANCE))
+app.config.update(
+    SECRET_KEY=load_session_secret(),
+    DATABASE=os.environ.get("TALECHEMY_DATABASE", str(INSTANCE / "talechemy.sqlite3")),
+    UPLOAD_FOLDER=str(INSTANCE / "uploads"),
+    MAX_CONTENT_LENGTH=5 * 1024 * 1024 + 1024,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("TALECHEMY_COOKIE_SECURE", "1" if os.environ.get("FLASK_ENV") == "production" or os.environ.get("VERCEL") == "1" else "0") == "1",
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 30,
+    TEMPLATES_AUTO_RELOAD=True,
+    SEND_FILE_MAX_AGE_DEFAULT=0,
+)
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("talechemy")
+init_database(app.config["DATABASE"])
+
+ALLOWED_SETTINGS = {"theme", "autosave", "notifications", "default_genre", "default_writing_style", "default_art_style", "page_size", "author_name", "cover_page", "sidebar_collapsed", "include_characters"}
+WORLD_FIELDS = {"title", "genre", "writing_style", "art_style", "description", "first_spark", "story_seed", "character_seed", "status", "cover_upload_id"}
+CHARACTER_FIELDS = {"name", "role", "age", "appearance", "personality", "background", "motivation", "strengths", "weaknesses", "goals", "secrets", "visual", "portrait_upload_id"}
+PANEL_FIELDS = {"description", "dialogue", "caption", "art_style", "mood", "lighting", "camera", "layout", "image_upload_id", "character_refs"}
+ALLOWED_STATUSES = {"Draft", "Completed", "Archived"}
+MAX_TEXT = 50000
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex
+
+
+def current_project_id() -> str:
+    project_id = session.get("project_id")
+    if not project_id:
+        abort(401, description="Workspace session is missing. Reload the app to start a new workspace.")
+    return str(project_id)
+
+
+def json_body() -> dict[str, Any]:
+    body = request.get_json(silent=True)
+    if body is None:
+        return {}
+    if not isinstance(body, dict):
+        abort(400, description="Request body must be a JSON object.")
+    return body
+
+
+def clean_text(value: Any, field: str, maximum: int = MAX_TEXT, required: bool = False) -> str:
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        abort(400, description=f"{field} must be text.")
+    value = value.strip()
+    if required and not value:
+        abort(400, description=f"{field} is required.")
+    if len(value) > maximum:
+        abort(400, description=f"{field} must be no longer than {maximum} characters.")
+    return value
+
+
+def parse_json(value: str | None, fallback: Any) -> Any:
+    if not value:
+        return fallback
+    try:
+        return json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return fallback
+
+
+def scoped_row(table: str, row_id: str) -> sqlite3.Row:
+    allowed_tables = {"worlds", "chapters", "scenes", "characters", "relationships", "panels"}
+    if table not in allowed_tables:
+        abort(500)
+    with connect(app.config["DATABASE"]) as db:
+        row = db.execute(f"SELECT * FROM {table} WHERE id = ? AND project_id = ?", (row_id, current_project_id())).fetchone()
+    if row is None:
+        abort(404, description=f"{table[:-1].title()} not found in this workspace.")
+    return row
+
+
+def upload_url(upload_id: str | None) -> str | None:
+    return url_for("serve_upload", upload_id=upload_id) if upload_id else None
+
+
+def serialize_character(row: sqlite3.Row) -> dict[str, Any]:
+    result = dict(row)
+    result["visual"] = parse_json(result.pop("visual_json", "{}"), {})
+    result["portrait_url"] = upload_url(result.get("portrait_upload_id"))
+    return result
+
+
+def serialize_panel(row: sqlite3.Row) -> dict[str, Any]:
+    result = dict(row)
+    result["image_url"] = upload_url(result.pop("image_upload_id", None))
+    result["character_refs"] = parse_json(result.pop("character_refs_json", "[]"), [])
+    return result
+
+
+def world_summary(db: sqlite3.Connection, project_id: str, world: sqlite3.Row) -> dict[str, Any]:
+    result = dict(world)
+    counts = db.execute(
+        """SELECT
+            (SELECT COUNT(*) FROM chapters WHERE world_id = ? AND project_id = ?) AS chapter_count,
+            (SELECT COUNT(*) FROM characters WHERE world_id = ? AND project_id = ?) AS character_count,
+            (SELECT COUNT(*) FROM panels WHERE world_id = ? AND project_id = ?) AS panel_count,
+            (SELECT COALESCE(SUM(word_count), 0) FROM scenes WHERE world_id = ? AND project_id = ?) AS word_count
+        """,
+        (world["id"], project_id, world["id"], project_id, world["id"], project_id, world["id"], project_id),
+    ).fetchone()
+    result.update(dict(counts))
+    result["cover_url"] = upload_url(result.pop("cover_upload_id", None))
+    current_scene_id = world["last_scene_id"]
+    if not current_scene_id:
+        first_scene = db.execute("SELECT id FROM scenes WHERE world_id = ? AND project_id = ? ORDER BY created_at, position LIMIT 1", (world["id"], project_id)).fetchone()
+        current_scene_id = first_scene["id"] if first_scene else None
+    last_scene = db.execute("SELECT s.title, s.position AS scene_position, c.title AS chapter_title, c.position AS chapter_position, (SELECT COUNT(*) FROM scenes WHERE chapter_id = s.chapter_id AND project_id = s.project_id) AS scene_count FROM scenes s JOIN chapters c ON c.id = s.chapter_id AND c.project_id = s.project_id WHERE s.id = ? AND s.project_id = ?", (current_scene_id, project_id)).fetchone() if current_scene_id else None
+    if current_scene_id and last_scene is None:
+        first_scene = db.execute("SELECT id FROM scenes WHERE world_id = ? AND project_id = ? ORDER BY created_at, position LIMIT 1", (world["id"], project_id)).fetchone()
+        current_scene_id = first_scene["id"] if first_scene else None
+        last_scene = db.execute("SELECT s.title, s.position AS scene_position, c.title AS chapter_title, c.position AS chapter_position, (SELECT COUNT(*) FROM scenes WHERE chapter_id = s.chapter_id AND project_id = s.project_id) AS scene_count FROM scenes s JOIN chapters c ON c.id = s.chapter_id AND c.project_id = s.project_id WHERE s.id = ? AND s.project_id = ?", (current_scene_id, project_id)).fetchone() if current_scene_id else None
+    result["last_scene_id"] = current_scene_id
+    result["last_scene_title"] = last_scene["title"] if last_scene else None
+    result["last_chapter_title"] = last_scene["chapter_title"] if last_scene else None
+    result["last_chapter_number"] = last_scene["chapter_position"] + 1 if last_scene else 0
+    result["last_scene_number"] = last_scene["scene_position"] + 1 if last_scene else 0
+    result["last_scene_count"] = last_scene["scene_count"] if last_scene else 0
+    result["last_edited"] = result["updated_at"]
+    return result
+
+
+def get_world_detail(world_id: str) -> dict[str, Any]:
+    project_id = current_project_id()
+    with connect(app.config["DATABASE"]) as db:
+        world = db.execute("SELECT * FROM worlds WHERE id = ? AND project_id = ?", (world_id, project_id)).fetchone()
+        if world is None:
+            abort(404, description="World not found in this workspace.")
+        chapters = db.execute("SELECT * FROM chapters WHERE world_id = ? AND project_id = ? ORDER BY position, created_at", (world_id, project_id)).fetchall()
+        chapter_data = []
+        for chapter in chapters:
+            item = dict(chapter)
+            item["scenes"] = [dict(scene) for scene in db.execute("SELECT * FROM scenes WHERE chapter_id = ? AND project_id = ? ORDER BY position, created_at", (chapter["id"], project_id)).fetchall()]
+            chapter_data.append(item)
+        characters = [serialize_character(row) for row in db.execute("SELECT * FROM characters WHERE world_id = ? AND project_id = ? ORDER BY name COLLATE NOCASE", (world_id, project_id)).fetchall()]
+        relationships = [dict(row) for row in db.execute("SELECT * FROM relationships WHERE world_id = ? AND project_id = ? ORDER BY created_at", (world_id, project_id)).fetchall()]
+        for relation in relationships:
+            relation["progression"] = parse_json(relation.pop("progression_json", "[]"), [])
+        result = world_summary(db, project_id, world)
+    result["chapters"] = chapter_data
+    result["characters"] = characters
+    result["relationships"] = relationships
+    return result
+
+
+def require_world(world_id: str) -> sqlite3.Row:
+    with connect(app.config["DATABASE"]) as db:
+        world = db.execute("SELECT * FROM worlds WHERE id = ? AND project_id = ?", (world_id, current_project_id())).fetchone()
+    if world is None:
+        abort(404, description="World not found in this workspace.")
+    return world
+
+
+def require_scene(scene_id: str) -> sqlite3.Row:
+    with connect(app.config["DATABASE"]) as db:
+        scene = db.execute("SELECT * FROM scenes WHERE id = ? AND project_id = ?", (scene_id, current_project_id())).fetchone()
+    if scene is None:
+        abort(404, description="Scene not found in this workspace.")
+    return scene
+
+
+def update_world_timestamp(db: sqlite3.Connection, world_id: str, project_id: str, timestamp: str | None = None) -> None:
+    db.execute("UPDATE worlds SET updated_at = ? WHERE id = ? AND project_id = ?", (timestamp or now(), world_id, project_id))
+
+
+@app.before_request
+def ensure_workspace_session() -> None:
+    if request.path.startswith("/static/") or request.path.startswith("/assets/") or request.path == "/api/health":
+        return
+    project_id = session.get("project_id")
+    if project_id:
+        with connect(app.config["DATABASE"]) as db:
+            exists = db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if exists:
+            return
+    if request.path not in {"/", "/api/bootstrap"}:
+        return
+    project_id = new_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", (project_id, "My Talechemy workspace", timestamp, timestamp))
+    session["project_id"] = project_id
+    session.permanent = True
+
+
+@app.errorhandler(HTTPException)
+def handle_http_error(error: HTTPException):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": error.description or error.name}), error.code
+    return error
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(error: Exception):
+    logger.exception("Unhandled Talechemy request error", exc_info=error)
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Something went wrong while saving this request. Your existing story text was not changed."}), 500
+    return make_response("Something went wrong. Please try again.", 500)
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.is_secure:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=63072000")
+    return response
+
+
+@app.route("/")
+def home():
+    return render_template("index.html")
+
+
+@app.get("/assets/<filename>")
+def public_story_asset(filename: str):
+    allowed = {"whispering-woods.png", "atlas-of-elsewhere.png", "tidebound.png", "mara-portrait.png"}
+    if filename not in allowed:
+        abort(404)
+    return send_from_directory(ROOT.parent / "public" / "worlds", filename, conditional=True, max_age=3600)
+
+
+@app.get("/api/health")
+def health():
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("SELECT 1").fetchone()
+    return jsonify({"ok": True, "storage": "sqlite"})
+
+
+@app.get("/api/bootstrap")
+def bootstrap():
+    project_id = current_project_id()
+    with connect(app.config["DATABASE"]) as db:
+        project = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        rows = db.execute("SELECT * FROM worlds WHERE project_id = ? ORDER BY updated_at DESC, created_at DESC", (project_id,)).fetchall()
+        worlds = [world_summary(db, project_id, row) for row in rows]
+    project_data = dict(project)
+    project_data["settings"] = parse_json(project_data.pop("settings_json"), {})
+    return jsonify({"project": project_data, "worlds": worlds})
+
+
+@app.get("/api/worlds")
+def list_worlds():
+    project_id = current_project_id()
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute("SELECT * FROM worlds WHERE project_id = ? ORDER BY updated_at DESC", (project_id,)).fetchall()
+        return jsonify([world_summary(db, project_id, row) for row in rows])
+
+
+@app.post("/api/worlds")
+def create_world():
+    body = json_body()
+    title = clean_text(body.get("title"), "Title", 120, required=True)
+    genre = clean_text(body.get("genre", "Fantasy"), "Genre", 80) or "Fantasy"
+    writing_style = clean_text(body.get("writing_style"), "Writing style", 100)
+    art_style = clean_text(body.get("art_style", "Watercolor storybook"), "Art style", 100)
+    description = clean_text(body.get("description"), "Description", 4000)
+    first_spark = clean_text(body.get("first_spark"), "First spark", 2000)
+    story_seed = clean_text(body.get("story_seed"), "Story seed", 2000)
+    character_seed = clean_text(body.get("character_seed"), "Character seed", 2000)
+    cover_upload_id = body.get("cover_upload_id") or None
+    if cover_upload_id:
+        with connect(app.config["DATABASE"]) as db:
+            if not db.execute("SELECT 1 FROM uploads WHERE id = ? AND project_id = ?", (cover_upload_id, current_project_id())).fetchone():
+                abort(400, description="Cover image does not belong to this workspace.")
+    project_id = current_project_id()
+    world_id = new_id()
+    chapter_id = new_id()
+    scene_id = new_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO worlds (id, project_id, title, genre, writing_style, art_style, description, first_spark, story_seed, character_seed, cover_upload_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (world_id, project_id, title, genre, writing_style, art_style, description, first_spark, story_seed, character_seed, cover_upload_id, timestamp, timestamp))
+        db.execute("INSERT INTO chapters (id, project_id, world_id, title, position, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)", (chapter_id, project_id, world_id, "Chapter One", timestamp, timestamp))
+        db.execute("INSERT INTO scenes (id, project_id, world_id, chapter_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (scene_id, project_id, world_id, chapter_id, "First scene", timestamp, timestamp))
+        db.execute("UPDATE worlds SET last_scene_id = ? WHERE id = ? AND project_id = ?", (scene_id, world_id, project_id))
+    return jsonify(get_world_detail(world_id)), 201
+
+
+@app.get("/api/worlds/<world_id>")
+def world_detail(world_id: str):
+    return jsonify(get_world_detail(world_id))
+
+
+@app.patch("/api/worlds/<world_id>")
+def update_world(world_id: str):
+    body = json_body()
+    require_world(world_id)
+    updates: dict[str, Any] = {}
+    for field in WORLD_FIELDS.intersection(body):
+        if field == "status":
+            if body[field] not in ALLOWED_STATUSES:
+                abort(400, description="Status must be Draft, Completed, or Archived.")
+            updates[field] = body[field]
+        elif field == "cover_upload_id":
+            upload_id = body[field] or None
+            if upload_id:
+                with connect(app.config["DATABASE"]) as db:
+                    valid = db.execute("SELECT 1 FROM uploads WHERE id = ? AND project_id = ?", (upload_id, current_project_id())).fetchone()
+                if not valid:
+                    abort(400, description="Cover image does not belong to this workspace.")
+            updates[field] = upload_id
+        else:
+            max_length = 120 if field == "title" else 4000 if field == "description" else 2000 if field in {"first_spark", "story_seed", "character_seed"} else 100
+            updates[field] = clean_text(body[field], field.replace("_", " ").title(), max_length, required=field == "title")
+    if not updates:
+        return jsonify(get_world_detail(world_id))
+    updates["updated_at"] = now()
+    assignments = ", ".join(f"{field} = ?" for field in updates)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute(f"UPDATE worlds SET {assignments} WHERE id = ? AND project_id = ?", (*updates.values(), world_id, current_project_id()))
+    return jsonify(get_world_detail(world_id))
+
+
+@app.delete("/api/worlds/<world_id>")
+def delete_world(world_id: str):
+    require_world(world_id)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("DELETE FROM worlds WHERE id = ? AND project_id = ?", (world_id, current_project_id()))
+    return jsonify({"deleted": True})
+
+
+@app.post("/api/worlds/<world_id>/duplicate")
+def duplicate_world(world_id: str):
+    original = require_world(world_id)
+    detail = get_world_detail(world_id)
+    project_id = current_project_id()
+    timestamp = now()
+    duplicate_id = new_id()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO worlds (id, project_id, title, genre, writing_style, art_style, description, first_spark, story_seed, character_seed, status, cover_upload_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Draft', ?, ?, ?)", (duplicate_id, project_id, f"Copy of {original['title']}", original["genre"], original["writing_style"], original["art_style"], original["description"], original["first_spark"], original["story_seed"], original["character_seed"], original["cover_upload_id"], timestamp, timestamp))
+        chapter_map: dict[str, str] = {}
+        scene_map: dict[str, str] = {}
+        for chapter in detail["chapters"]:
+            new_chapter_id = new_id()
+            chapter_map[chapter["id"]] = new_chapter_id
+            db.execute("INSERT INTO chapters (id, project_id, world_id, title, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (new_chapter_id, project_id, duplicate_id, chapter["title"], chapter["position"], timestamp, timestamp))
+            for scene in chapter["scenes"]:
+                new_scene_id = new_id()
+                scene_map[scene["id"]] = new_scene_id
+                db.execute("INSERT INTO scenes (id, project_id, world_id, chapter_id, title, content, notes, position, word_count, character_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (new_scene_id, project_id, duplicate_id, new_chapter_id, scene["title"], scene["content"], scene["notes"], scene["position"], scene["word_count"], scene["character_count"], timestamp, timestamp))
+        char_map: dict[str, str] = {}
+        for character in detail["characters"]:
+            new_character_id = new_id()
+            char_map[character["id"]] = new_character_id
+            db.execute("INSERT INTO characters (id, project_id, world_id, name, role, age, appearance, personality, background, motivation, strengths, weaknesses, goals, secrets, visual_json, portrait_upload_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (new_character_id, project_id, duplicate_id, character["name"], character["role"], character["age"], character["appearance"], character["personality"], character["background"], character["motivation"], character["strengths"], character["weaknesses"], character["goals"], character["secrets"], json.dumps(character["visual"], ensure_ascii=False), character["portrait_upload_id"], timestamp, timestamp))
+        for relation in detail["relationships"]:
+            if relation["from_character_id"] in char_map and relation["to_character_id"] in char_map:
+                db.execute("INSERT INTO relationships (id, project_id, world_id, from_character_id, to_character_id, relationship_type, notes, progression_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (new_id(), project_id, duplicate_id, char_map[relation["from_character_id"]], char_map[relation["to_character_id"]], relation["relationship_type"], relation["notes"], json.dumps(relation["progression"], ensure_ascii=False), timestamp, timestamp))
+        for source_scene_id, copied_scene_id in scene_map.items():
+            source_panels = db.execute("SELECT * FROM panels WHERE scene_id = ? AND project_id = ?", (source_scene_id, project_id)).fetchall()
+            for panel in source_panels:
+                references = [char_map[item] for item in parse_json(panel["character_refs_json"], []) if item in char_map]
+                db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, dialogue, caption, art_style, mood, lighting, camera, character_refs_json, layout, image_upload_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (new_id(), project_id, duplicate_id, copied_scene_id, panel["position"], panel["description"], panel["dialogue"], panel["caption"], panel["art_style"], panel["mood"], panel["lighting"], panel["camera"], json.dumps(references), panel["layout"], panel["image_upload_id"], timestamp, timestamp))
+        if original["last_scene_id"] in scene_map:
+            db.execute("UPDATE worlds SET last_scene_id = ? WHERE id = ? AND project_id = ?", (scene_map[original["last_scene_id"]], duplicate_id, project_id))
+    return jsonify(get_world_detail(duplicate_id)), 201
+
+
+@app.post("/api/worlds/<world_id>/chapters")
+def create_chapter(world_id: str):
+    require_world(world_id)
+    title = clean_text(json_body().get("title", "New chapter"), "Chapter title", 120, required=True)
+    project_id = current_project_id()
+    chapter_id = new_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM chapters WHERE world_id = ? AND project_id = ?", (world_id, project_id)).fetchone()[0]
+        db.execute("INSERT INTO chapters (id, project_id, world_id, title, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (chapter_id, project_id, world_id, title, position, timestamp, timestamp))
+        scene_id = new_id()
+        db.execute("INSERT INTO scenes (id, project_id, world_id, chapter_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (scene_id, project_id, world_id, chapter_id, "First scene", timestamp, timestamp))
+        update_world_timestamp(db, world_id, project_id, timestamp)
+    return jsonify({"id": chapter_id, "world_id": world_id, "title": title, "position": position, "scenes": [{"id": scene_id, "title": "First scene", "content": "", "word_count": 0}]}), 201
+
+
+@app.put("/api/worlds/<world_id>/chapters/order")
+def reorder_chapters(world_id: str):
+    require_world(world_id)
+    body = json_body()
+    chapter_ids = body.get("chapter_ids")
+    if not isinstance(chapter_ids, list) or len(chapter_ids) > 100 or any(not isinstance(item, str) for item in chapter_ids):
+        abort(400, description="Chapter order must be a list of chapter IDs.")
+    project_id = current_project_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        existing = {row["id"] for row in db.execute("SELECT id FROM chapters WHERE world_id = ? AND project_id = ?", (world_id, project_id)).fetchall()}
+        if len(chapter_ids) != len(existing) or set(chapter_ids) != existing:
+            abort(400, description="Chapter order must include each chapter in this world exactly once.")
+        for position, chapter_id in enumerate(chapter_ids):
+            db.execute("UPDATE chapters SET position = ? WHERE id = ? AND world_id = ? AND project_id = ?", (position + 1000, chapter_id, world_id, project_id))
+        for position, chapter_id in enumerate(chapter_ids):
+            db.execute("UPDATE chapters SET position = ?, updated_at = ? WHERE id = ? AND world_id = ? AND project_id = ?", (position, timestamp, chapter_id, world_id, project_id))
+        update_world_timestamp(db, world_id, project_id, timestamp)
+    return jsonify({"ordered": True})
+
+
+@app.patch("/api/chapters/<chapter_id>")
+def update_chapter(chapter_id: str):
+    chapter = scoped_row("chapters", chapter_id)
+    body = json_body()
+    title = clean_text(body.get("title"), "Chapter title", 120, required=True)
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("UPDATE chapters SET title = ?, updated_at = ? WHERE id = ? AND project_id = ?", (title, timestamp, chapter_id, current_project_id()))
+        update_world_timestamp(db, chapter["world_id"], current_project_id(), timestamp)
+    return jsonify({"id": chapter_id, "title": title, "updated_at": timestamp})
+
+
+@app.delete("/api/chapters/<chapter_id>")
+def delete_chapter(chapter_id: str):
+    chapter = scoped_row("chapters", chapter_id)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("UPDATE worlds SET last_scene_id = NULL WHERE id = ? AND project_id = ? AND last_scene_id IN (SELECT id FROM scenes WHERE chapter_id = ? AND project_id = ?)", (chapter["world_id"], current_project_id(), chapter_id, current_project_id()))
+        db.execute("DELETE FROM chapters WHERE id = ? AND project_id = ?", (chapter_id, current_project_id()))
+        update_world_timestamp(db, chapter["world_id"], current_project_id())
+    return jsonify({"deleted": True})
+
+
+@app.post("/api/chapters/<chapter_id>/scenes")
+def create_scene(chapter_id: str):
+    chapter = scoped_row("chapters", chapter_id)
+    title = clean_text(json_body().get("title", "New scene"), "Scene title", 160, required=True)
+    project_id = current_project_id()
+    scene_id = new_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM scenes WHERE chapter_id = ? AND project_id = ?", (chapter_id, project_id)).fetchone()[0]
+        db.execute("INSERT INTO scenes (id, project_id, world_id, chapter_id, title, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (scene_id, project_id, chapter["world_id"], chapter_id, title, position, timestamp, timestamp))
+        db.execute("UPDATE worlds SET last_scene_id = ?, updated_at = ? WHERE id = ? AND project_id = ?", (scene_id, timestamp, chapter["world_id"], project_id))
+    return jsonify({"id": scene_id, "world_id": chapter["world_id"], "chapter_id": chapter_id, "title": title, "content": "", "notes": "", "position": position, "word_count": 0, "updated_at": timestamp}), 201
+
+
+@app.put("/api/chapters/<chapter_id>/scenes/order")
+def reorder_scenes(chapter_id: str):
+    chapter = scoped_row("chapters", chapter_id)
+    body = json_body()
+    scene_ids = body.get("scene_ids")
+    if not isinstance(scene_ids, list) or len(scene_ids) > 200 or any(not isinstance(item, str) for item in scene_ids):
+        abort(400, description="Scene order must be a list of scene IDs.")
+    project_id = current_project_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        existing = {row["id"] for row in db.execute("SELECT id FROM scenes WHERE chapter_id = ? AND project_id = ?", (chapter_id, project_id)).fetchall()}
+        if len(scene_ids) != len(existing) or set(scene_ids) != existing:
+            abort(400, description="Scene order must include each scene in this chapter exactly once.")
+        for position, scene_id in enumerate(scene_ids):
+            db.execute("UPDATE scenes SET position = ? WHERE id = ? AND chapter_id = ? AND project_id = ?", (position + 1000, scene_id, chapter_id, project_id))
+        for position, scene_id in enumerate(scene_ids):
+            db.execute("UPDATE scenes SET position = ?, updated_at = ? WHERE id = ? AND chapter_id = ? AND project_id = ?", (position, timestamp, scene_id, chapter_id, project_id))
+        update_world_timestamp(db, chapter["world_id"], project_id, timestamp)
+    return jsonify({"ordered": True})
+
+
+@app.patch("/api/scenes/<scene_id>")
+def update_scene(scene_id: str):
+    scene = require_scene(scene_id)
+    body = json_body()
+    allowed = {"title", "content", "notes"}.intersection(body)
+    if not allowed:
+        return jsonify(dict(scene))
+    updates: dict[str, Any] = {}
+    for field in allowed:
+        updates[field] = clean_text(body[field], field.title(), 160 if field == "title" else MAX_TEXT, required=field == "title")
+    if not any(updates[field] != scene[field] for field in updates):
+        return jsonify(dict(scene))
+    timestamp = now()
+    project_id = current_project_id()
+    with connect(app.config["DATABASE"]) as db:
+        if "content" in updates and updates["content"] != scene["content"]:
+            db.execute("INSERT INTO scene_versions (id, project_id, world_id, scene_id, title, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (new_id(), project_id, scene["world_id"], scene_id, scene["title"], scene["content"], timestamp))
+            db.execute("DELETE FROM scene_versions WHERE scene_id = ? AND project_id = ? AND id NOT IN (SELECT id FROM scene_versions WHERE scene_id = ? AND project_id = ? ORDER BY created_at DESC LIMIT 50)", (scene_id, project_id, scene_id, project_id))
+        if "content" in updates:
+            updates["word_count"] = len(re.findall(r"\b[\w’'-]+\b", updates["content"], flags=re.UNICODE))
+            updates["character_count"] = len(updates["content"])
+        updates["updated_at"] = timestamp
+        assignments = ", ".join(f"{field} = ?" for field in updates)
+        db.execute(f"UPDATE scenes SET {assignments} WHERE id = ? AND project_id = ?", (*updates.values(), scene_id, project_id))
+        db.execute("UPDATE worlds SET last_scene_id = ?, updated_at = ? WHERE id = ? AND project_id = ?", (scene_id, timestamp, scene["world_id"], project_id))
+        db.execute("UPDATE chapters SET updated_at = ? WHERE id = ? AND project_id = ?", (timestamp, scene["chapter_id"], project_id))
+        row = db.execute("SELECT * FROM scenes WHERE id = ? AND project_id = ?", (scene_id, project_id)).fetchone()
+    return jsonify(dict(row))
+
+
+@app.delete("/api/scenes/<scene_id>")
+def delete_scene(scene_id: str):
+    scene = require_scene(scene_id)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("DELETE FROM scenes WHERE id = ? AND project_id = ?", (scene_id, current_project_id()))
+        db.execute("UPDATE worlds SET last_scene_id = NULL WHERE id = ? AND project_id = ? AND last_scene_id = ?", (scene["world_id"], current_project_id(), scene_id))
+        update_world_timestamp(db, scene["world_id"], current_project_id())
+    return jsonify({"deleted": True})
+
+
+@app.get("/api/scenes/<scene_id>/versions")
+def scene_versions(scene_id: str):
+    require_scene(scene_id)
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute("SELECT id, title, created_at, length(content) AS character_count FROM scene_versions WHERE scene_id = ? AND project_id = ? ORDER BY created_at DESC LIMIT 50", (scene_id, current_project_id())).fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
+@app.post("/api/scenes/<scene_id>/versions/<version_id>/restore")
+def restore_scene_version(scene_id: str, version_id: str):
+    scene = require_scene(scene_id)
+    project_id = current_project_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        version = db.execute("SELECT * FROM scene_versions WHERE id = ? AND scene_id = ? AND project_id = ?", (version_id, scene_id, project_id)).fetchone()
+        if version is None:
+            abort(404, description="Scene version not found in this workspace.")
+        db.execute("INSERT INTO scene_versions (id, project_id, world_id, scene_id, title, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (new_id(), project_id, scene["world_id"], scene_id, scene["title"], scene["content"], timestamp))
+        content = version["content"]
+        db.execute("UPDATE scenes SET title = ?, content = ?, word_count = ?, character_count = ?, updated_at = ? WHERE id = ? AND project_id = ?", (version["title"], content, len(re.findall(r"\b[\w’'-]+\b", content)), len(content), timestamp, scene_id, project_id))
+        db.execute("UPDATE worlds SET last_scene_id = ?, updated_at = ? WHERE id = ? AND project_id = ?", (scene_id, timestamp, scene["world_id"], project_id))
+        restored = db.execute("SELECT * FROM scenes WHERE id = ? AND project_id = ?", (scene_id, project_id)).fetchone()
+    return jsonify(dict(restored))
+
+
+@app.route("/api/worlds/<world_id>/characters", methods=["GET", "POST"])
+def world_characters(world_id: str):
+    require_world(world_id)
+    project_id = current_project_id()
+    if request.method == "GET":
+        with connect(app.config["DATABASE"]) as db:
+            rows = db.execute("SELECT * FROM characters WHERE world_id = ? AND project_id = ? ORDER BY name COLLATE NOCASE", (world_id, project_id)).fetchall()
+        return jsonify([serialize_character(row) for row in rows])
+    body = json_body()
+    name = clean_text(body.get("name"), "Name", 100, required=True)
+    values = {field: clean_text(body.get(field), field.title(), 4000) for field in CHARACTER_FIELDS - {"age", "visual", "portrait_upload_id", "name"}}
+    age = body.get("age")
+    if age in ("", None):
+        age = None
+    elif not isinstance(age, int) or isinstance(age, bool) or age < 0 or age > 130:
+        abort(400, description="Age must be a whole number between 0 and 130.")
+    visual = body.get("visual", {})
+    if not isinstance(visual, dict) or len(json.dumps(visual)) > 10000:
+        abort(400, description="Visual reference must be a small JSON object.")
+    portrait_id = body.get("portrait_upload_id") or None
+    if portrait_id:
+        with connect(app.config["DATABASE"]) as db:
+            if not db.execute("SELECT 1 FROM uploads WHERE id = ? AND project_id = ?", (portrait_id, project_id)).fetchone():
+                abort(400, description="Portrait image does not belong to this workspace.")
+    character_id = new_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO characters (id, project_id, world_id, name, role, age, appearance, personality, background, motivation, strengths, weaknesses, goals, secrets, visual_json, portrait_upload_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (character_id, project_id, world_id, name, values["role"], age, values["appearance"], values["personality"], values["background"], values["motivation"], values["strengths"], values["weaknesses"], values["goals"], values["secrets"], json.dumps(visual, ensure_ascii=False), portrait_id, timestamp, timestamp))
+        update_world_timestamp(db, world_id, project_id, timestamp)
+        row = db.execute("SELECT * FROM characters WHERE id = ? AND project_id = ?", (character_id, project_id)).fetchone()
+    return jsonify(serialize_character(row)), 201
+
+
+@app.patch("/api/characters/<character_id>")
+def update_character(character_id: str):
+    character = scoped_row("characters", character_id)
+    body = json_body()
+    updates: dict[str, Any] = {}
+    for field in CHARACTER_FIELDS.intersection(body):
+        value = body[field]
+        if field == "name":
+            updates[field] = clean_text(value, "Name", 100, required=True)
+        elif field == "age":
+            if value in ("", None):
+                updates[field] = None
+            elif not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > 130:
+                abort(400, description="Age must be a whole number between 0 and 130.")
+            else:
+                updates[field] = value
+        elif field == "visual":
+            if not isinstance(value, dict) or len(json.dumps(value)) > 10000:
+                abort(400, description="Visual reference must be a small JSON object.")
+            updates["visual_json"] = json.dumps(value, ensure_ascii=False)
+        elif field == "portrait_upload_id":
+            upload_id = value or None
+            if upload_id:
+                with connect(app.config["DATABASE"]) as db:
+                    if not db.execute("SELECT 1 FROM uploads WHERE id = ? AND project_id = ?", (upload_id, current_project_id())).fetchone():
+                        abort(400, description="Portrait image does not belong to this workspace.")
+            updates[field] = upload_id
+        else:
+            updates[field] = clean_text(value, field.title(), 4000)
+    if not updates:
+        return jsonify(serialize_character(character))
+    updates["updated_at"] = now()
+    assignments = ", ".join(f"{field} = ?" for field in updates)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute(f"UPDATE characters SET {assignments} WHERE id = ? AND project_id = ?", (*updates.values(), character_id, current_project_id()))
+        update_world_timestamp(db, character["world_id"], current_project_id())
+        row = db.execute("SELECT * FROM characters WHERE id = ? AND project_id = ?", (character_id, current_project_id())).fetchone()
+    return jsonify(serialize_character(row))
+
+
+@app.delete("/api/characters/<character_id>")
+def delete_character(character_id: str):
+    character = scoped_row("characters", character_id)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("DELETE FROM characters WHERE id = ? AND project_id = ?", (character_id, current_project_id()))
+        update_world_timestamp(db, character["world_id"], current_project_id())
+    return jsonify({"deleted": True})
+
+
+@app.route("/api/worlds/<world_id>/relationships", methods=["GET", "POST"])
+def world_relationships(world_id: str):
+    require_world(world_id)
+    project_id = current_project_id()
+    if request.method == "GET":
+        with connect(app.config["DATABASE"]) as db:
+            rows = db.execute("SELECT * FROM relationships WHERE world_id = ? AND project_id = ? ORDER BY created_at", (world_id, project_id)).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["progression"] = parse_json(item.pop("progression_json"), [])
+            results.append(item)
+        return jsonify(results)
+    body = json_body()
+    first = clean_text(body.get("from_character_id"), "First character", 40, required=True)
+    second = clean_text(body.get("to_character_id"), "Second character", 40, required=True)
+    if first == second:
+        abort(400, description="Choose two different characters.")
+    relationship_type = clean_text(body.get("relationship_type", "Friend"), "Relationship type", 40) or "Friend"
+    notes = clean_text(body.get("notes"), "Relationship notes", 2000)
+    progression = body.get("progression", [])
+    if not isinstance(progression, list) or len(json.dumps(progression)) > 10000:
+        abort(400, description="Progression must be a short list of notes.")
+    progression = [clean_text(item, "Progression note", 500) for item in progression]
+    with connect(app.config["DATABASE"]) as db:
+        for character_id in (first, second):
+            if not db.execute("SELECT 1 FROM characters WHERE id = ? AND world_id = ? AND project_id = ?", (character_id, world_id, project_id)).fetchone():
+                abort(400, description="Both characters must belong to this world.")
+        relationship_id = new_id()
+        timestamp = now()
+        try:
+            db.execute("INSERT INTO relationships (id, project_id, world_id, from_character_id, to_character_id, relationship_type, notes, progression_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (relationship_id, project_id, world_id, first, second, relationship_type, notes, json.dumps(progression, ensure_ascii=False), timestamp, timestamp))
+        except sqlite3.IntegrityError:
+            abort(409, description="This relationship already exists.")
+        update_world_timestamp(db, world_id, project_id, timestamp)
+        row = db.execute("SELECT * FROM relationships WHERE id = ? AND project_id = ?", (relationship_id, project_id)).fetchone()
+    result = dict(row)
+    result["progression"] = progression
+    result.pop("progression_json", None)
+    return jsonify(result), 201
+
+
+@app.patch("/api/relationships/<relationship_id>")
+def update_relationship(relationship_id: str):
+    relation = scoped_row("relationships", relationship_id)
+    body = json_body()
+    updates: dict[str, Any] = {}
+    if "relationship_type" in body:
+        updates["relationship_type"] = clean_text(body["relationship_type"], "Relationship type", 40, required=True)
+    if "notes" in body:
+        updates["notes"] = clean_text(body["notes"], "Notes", 2000)
+    if "progression" in body:
+        if not isinstance(body["progression"], list) or len(json.dumps(body["progression"])) > 10000:
+            abort(400, description="Progression must be a short list of notes.")
+        updates["progression_json"] = json.dumps(body["progression"], ensure_ascii=False)
+    if not updates:
+        return jsonify({"id": relationship_id, "updated": False})
+    updates["updated_at"] = now()
+    with connect(app.config["DATABASE"]) as db:
+        assignments = ", ".join(f"{field} = ?" for field in updates)
+        db.execute(f"UPDATE relationships SET {assignments} WHERE id = ? AND project_id = ?", (*updates.values(), relationship_id, current_project_id()))
+        update_world_timestamp(db, relation["world_id"], current_project_id())
+    return jsonify({"id": relationship_id, "updated": True})
+
+
+@app.delete("/api/relationships/<relationship_id>")
+def delete_relationship(relationship_id: str):
+    relation = scoped_row("relationships", relationship_id)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("DELETE FROM relationships WHERE id = ? AND project_id = ?", (relationship_id, current_project_id()))
+        update_world_timestamp(db, relation["world_id"], current_project_id())
+    return jsonify({"deleted": True})
+
+
+@app.route("/api/scenes/<scene_id>/panels", methods=["GET", "POST"])
+def scene_panels(scene_id: str):
+    scene = require_scene(scene_id)
+    project_id = current_project_id()
+    if request.method == "GET":
+        with connect(app.config["DATABASE"]) as db:
+            rows = db.execute("SELECT * FROM panels WHERE scene_id = ? AND project_id = ? ORDER BY position", (scene_id, project_id)).fetchall()
+        return jsonify([serialize_panel(row) for row in rows])
+    body = json_body()
+    panel_id = new_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM panels WHERE scene_id = ? AND project_id = ?", (scene_id, project_id)).fetchone()[0]
+        db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, art_style, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (panel_id, project_id, scene["world_id"], scene_id, position, clean_text(body.get("description"), "Panel description", 2000), clean_text(body.get("art_style"), "Art style", 100), timestamp, timestamp))
+        update_world_timestamp(db, scene["world_id"], project_id, timestamp)
+        row = db.execute("SELECT * FROM panels WHERE id = ? AND project_id = ?", (panel_id, project_id)).fetchone()
+    return jsonify(serialize_panel(row)), 201
+
+
+@app.patch("/api/panels/<panel_id>")
+def update_panel(panel_id: str):
+    panel = scoped_row("panels", panel_id)
+    body = json_body()
+    updates: dict[str, Any] = {}
+    for field in PANEL_FIELDS.intersection(body):
+        if field == "layout":
+            if body[field] not in {"Grid", "Vertical Webtoon"}:
+                abort(400, description="Layout must be Grid or Vertical Webtoon.")
+            updates[field] = body[field]
+        elif field == "image_upload_id":
+            upload_id = body[field] or None
+            if upload_id:
+                with connect(app.config["DATABASE"]) as db:
+                    if not db.execute("SELECT 1 FROM uploads WHERE id = ? AND project_id = ?", (upload_id, current_project_id())).fetchone():
+                        abort(400, description="Panel image does not belong to this workspace.")
+            updates[field] = upload_id
+        elif field == "character_refs":
+            refs = body[field]
+            if not isinstance(refs, list) or len(refs) > 40 or any(not isinstance(item, str) for item in refs):
+                abort(400, description="Character references must be a list of character IDs.")
+            with connect(app.config["DATABASE"]) as db:
+                for character_id in refs:
+                    if not db.execute("SELECT 1 FROM characters WHERE id = ? AND world_id = ? AND project_id = ?", (character_id, panel["world_id"], current_project_id())).fetchone():
+                        abort(400, description="Panel character references must belong to this world.")
+            updates["character_refs_json"] = json.dumps(list(dict.fromkeys(refs)))
+        else:
+            updates[field] = clean_text(body[field], field.replace("_", " ").title(), 2000)
+    if not updates:
+        return jsonify(serialize_panel(panel))
+    updates["updated_at"] = now()
+    assignments = ", ".join(f"{field} = ?" for field in updates)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute(f"UPDATE panels SET {assignments} WHERE id = ? AND project_id = ?", (*updates.values(), panel_id, current_project_id()))
+        update_world_timestamp(db, panel["world_id"], current_project_id())
+        row = db.execute("SELECT * FROM panels WHERE id = ? AND project_id = ?", (panel_id, current_project_id())).fetchone()
+    return jsonify(serialize_panel(row))
+
+
+@app.delete("/api/panels/<panel_id>")
+def delete_panel(panel_id: str):
+    panel = scoped_row("panels", panel_id)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("DELETE FROM panels WHERE id = ? AND project_id = ?", (panel_id, current_project_id()))
+        update_world_timestamp(db, panel["world_id"], current_project_id())
+    return jsonify({"deleted": True})
+
+
+@app.put("/api/scenes/<scene_id>/panels/order")
+def reorder_panels(scene_id: str):
+    require_scene(scene_id)
+    body = json_body()
+    panel_ids = body.get("panel_ids")
+    if not isinstance(panel_ids, list) or len(panel_ids) > 100 or any(not isinstance(item, str) for item in panel_ids):
+        abort(400, description="Panel order must be a list of panel IDs.")
+    project_id = current_project_id()
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        existing = {row["id"] for row in db.execute("SELECT id FROM panels WHERE scene_id = ? AND project_id = ?", (scene_id, project_id)).fetchall()}
+        if len(panel_ids) != len(existing) or set(panel_ids) != existing:
+            abort(400, description="Panel order must include each panel in this scene exactly once.")
+        for position, panel_id in enumerate(panel_ids):
+            db.execute("UPDATE panels SET position = ?, updated_at = ? WHERE id = ? AND scene_id = ? AND project_id = ?", (position + 1000, timestamp, panel_id, scene_id, project_id))
+        for position, panel_id in enumerate(panel_ids):
+            db.execute("UPDATE panels SET position = ? WHERE id = ? AND scene_id = ? AND project_id = ?", (position, panel_id, scene_id, project_id))
+        scene = db.execute("SELECT world_id FROM scenes WHERE id = ? AND project_id = ?", (scene_id, project_id)).fetchone()
+        update_world_timestamp(db, scene["world_id"], project_id, timestamp)
+    return jsonify({"ordered": True})
+
+
+@app.post("/api/uploads")
+def upload_file():
+    uploaded = request.files.get("file")
+    if uploaded is None or not uploaded.filename:
+        abort(400, description="Choose an image file to upload.")
+    safe_name = secure_filename(uploaded.filename)
+    extension = Path(safe_name).suffix.lower()
+    allowed_types = {
+        ".png": ("image/png", "PNG", lambda data: data.startswith(b"\x89PNG\r\n\x1a\n")),
+        ".jpg": ("image/jpeg", "JPEG", lambda data: data.startswith(b"\xff\xd8\xff")),
+        ".jpeg": ("image/jpeg", "JPEG", lambda data: data.startswith(b"\xff\xd8\xff")),
+        ".webp": ("image/webp", "WEBP", lambda data: data.startswith(b"RIFF") and data[8:12] == b"WEBP"),
+    }
+    if extension not in allowed_types:
+        abort(400, description="Upload a PNG, JPEG, or WebP image.")
+    data = uploaded.stream.read(5 * 1024 * 1024 + 1)
+    content_type, expected_format, check_signature = allowed_types[extension]
+    if len(data) > 5 * 1024 * 1024:
+        abort(413, description="Images must be 5 MB or smaller.")
+    if not check_signature(data):
+        abort(400, description="The file does not match its image type.")
+    from io import BytesIO
+    from PIL import Image, UnidentifiedImageError
+    try:
+        with Image.open(BytesIO(data)) as image:
+            image_format = image.format
+            width, height = image.size
+            image.verify()
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+        abort(400, description="The uploaded file is not a valid supported image.")
+    if image_format != expected_format or width * height > 20_000_000:
+        abort(400, description="Use a valid image with no more than 20 megapixels.")
+    project_id = current_project_id()
+    upload_id = new_id()
+    stored_name = f"{upload_id}{extension}"
+    project_folder = Path(app.config["UPLOAD_FOLDER"]) / project_id
+    project_folder.mkdir(parents=True, exist_ok=True)
+    destination = project_folder / stored_name
+    timestamp = now()
+    try:
+        destination.write_bytes(data)
+        with connect(app.config["DATABASE"]) as db:
+            db.execute("INSERT INTO uploads (id, project_id, stored_name, original_name, content_type, byte_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (upload_id, project_id, stored_name, safe_name[:200], content_type, len(data), timestamp))
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    return jsonify({"id": upload_id, "url": upload_url(upload_id), "name": safe_name, "content_type": content_type, "byte_size": len(data)}), 201
+
+
+@app.get("/api/uploads/<upload_id>")
+def serve_upload(upload_id: str):
+    with connect(app.config["DATABASE"]) as db:
+        upload = db.execute("SELECT * FROM uploads WHERE id = ? AND project_id = ?", (upload_id, current_project_id())).fetchone()
+    if upload is None:
+        abort(404, description="Image not found in this workspace.")
+    folder = Path(app.config["UPLOAD_FOLDER"]) / current_project_id()
+    return send_from_directory(folder, upload["stored_name"], mimetype=upload["content_type"], conditional=True, max_age=3600)
+
+
+@app.get("/api/worlds/<world_id>/insights")
+def world_insights(world_id: str):
+    require_world(world_id)
+    project_id = current_project_id()
+    with connect(app.config["DATABASE"]) as db:
+        scenes = db.execute("SELECT id, title, content, word_count FROM scenes WHERE world_id = ? AND project_id = ? ORDER BY updated_at", (world_id, project_id)).fetchall()
+        characters = db.execute("SELECT id, name, appearance, personality, motivation, goals FROM characters WHERE world_id = ? AND project_id = ?", (world_id, project_id)).fetchall()
+        relationships = db.execute("SELECT COUNT(*) FROM relationships WHERE world_id = ? AND project_id = ?", (world_id, project_id)).fetchone()[0]
+    total_words = sum(scene["word_count"] for scene in scenes)
+    scene_count = len(scenes)
+    dialogue_lines = sum(len(re.findall(r"[“\"]([^”\"]+)[”\"]\s*(?:said|asked|replied)?", scene["content"])) for scene in scenes)
+    filled_traits = sum(bool(character[field]) for character in characters for field in ("appearance", "personality", "motivation", "goals"))
+    possible_traits = max(1, len(characters) * 4)
+    scene_lengths = [scene["word_count"] for scene in scenes]
+    average_scene_words = round(total_words / scene_count) if scene_count else 0
+    pacing_spread = max(scene_lengths) - min(scene_lengths) if scene_lengths else 0
+    def count_name_mentions(name: str) -> int:
+        pattern = rf"(?<!\w){re.escape(name)}(?!\w)"
+        return sum(len(re.findall(pattern, scene["content"], flags=re.IGNORECASE)) for scene in scenes)
+
+    character_mentions = 0
+    for character in characters:
+        full_name = character["name"].strip()
+        full_mentions = count_name_mentions(full_name)
+        if full_mentions:
+            character_mentions += full_mentions
+        else:
+            first_name = full_name.split()[0] if full_name.split() else full_name
+            character_mentions += count_name_mentions(first_name)
+    longest_scene = max(scenes, key=lambda scene: scene["word_count"], default=None)
+    insights = [
+        {"title": "Story coherence", "summary": f"{scene_count} scene{'s' if scene_count != 1 else ''} and {total_words:,} words form the current draft.", "tip": "Keep a short scene note when a detail needs to carry forward.", "tone": "lavender" if scene_count else "peach", "scene_id": scenes[-1]["id"] if scenes else None},
+        {"title": "Character consistency", "summary": f"{filled_traits} of {possible_traits} core character traits are documented across {len(characters)} character{'s' if len(characters) != 1 else ''}.", "tip": "Add appearance, motivation, or goals to make continuity checks more useful.", "tone": "mint" if filled_traits >= possible_traits / 2 else "peach", "scene_id": None},
+        {"title": "Dialogue clarity", "summary": f"The draft currently contains {dialogue_lines} quoted dialogue line{'s' if dialogue_lines != 1 else ''}.", "tip": "Read dialogue aloud and check that each character has a distinct rhythm.", "tone": "lavender", "scene_id": scenes[-1]["id"] if scenes else None},
+        {"title": "Scene development", "summary": f"{scene_count} saved scene{'s' if scene_count != 1 else ''}; {relationships} character relationship{'s' if relationships != 1 else ''} recorded.", "tip": "Give each scene a small change in knowledge, feeling, or intention.", "tone": "mint" if scene_count else "peach", "scene_id": scenes[-1]["id"] if scenes else None},
+        {"title": "Plot pacing", "summary": f"Scenes average {average_scene_words:,} words, with a {pacing_spread:,}-word spread between the shortest and longest.", "tip": "Compare the longest scene with its neighbors and see whether each beat has room to breathe.", "tone": "lavender", "scene_id": longest_scene["id"] if longest_scene else None},
+        {"title": "Character development", "summary": f"Saved character names appear {character_mentions} time{'s' if character_mentions != 1 else ''} across the current manuscript.", "tip": "Use scene notes to track how a character’s choices shift, not only what they look like.", "tone": "mint" if character_mentions else "peach", "scene_id": scenes[-1]["id"] if scenes else None},
+    ]
+    return jsonify({"insights": insights, "summary": {"word_count": total_words, "scene_count": scene_count, "character_count": len(characters), "relationship_count": relationships}})
+
+
+@app.route("/api/settings", methods=["GET", "PUT"])
+def settings():
+    project_id = current_project_id()
+    if request.method == "GET":
+        with connect(app.config["DATABASE"]) as db:
+            row = db.execute("SELECT settings_json FROM projects WHERE id = ?", (project_id,)).fetchone()
+        return jsonify(parse_json(row["settings_json"], {}))
+    body = json_body()
+    if not set(body).issubset(ALLOWED_SETTINGS):
+        abort(400, description="One or more settings are not supported.")
+    with connect(app.config["DATABASE"]) as db:
+        row = db.execute("SELECT settings_json FROM projects WHERE id = ?", (project_id,)).fetchone()
+        updated = parse_json(row["settings_json"], {})
+        for key, value in body.items():
+            if key in {"autosave", "notifications", "cover_page", "sidebar_collapsed", "include_characters"} and not isinstance(value, bool):
+                abort(400, description=f"{key} must be true or false.")
+            if key == "theme" and value not in {"light", "dark"}:
+                abort(400, description="Theme must be light or dark.")
+            if key == "page_size" and value not in {"A4", "Letter"}:
+                abort(400, description="Page size must be A4 or Letter.")
+            if key not in {"autosave", "notifications", "theme", "page_size", "cover_page", "sidebar_collapsed", "include_characters"}:
+                value = clean_text(value, key.replace("_", " ").title(), 100)
+            updated[key] = value
+        db.execute("UPDATE projects SET settings_json = ?, updated_at = ? WHERE id = ?", (json.dumps(updated, ensure_ascii=False), now(), project_id))
+    return jsonify(updated)
+
+
+@app.post("/api/study/events")
+def create_study_event():
+    body = json_body()
+    feature = clean_text(body.get("feature"), "Feature", 80, required=True)
+    action = clean_text(body.get("action"), "Action", 80, required=True)
+    payload = body.get("payload", {})
+    if not isinstance(payload, dict) or len(json.dumps(payload)) > 4000:
+        abort(400, description="Event payload must be a small JSON object.")
+    duration = body.get("duration_ms", 0)
+    if not isinstance(duration, int) or isinstance(duration, bool) or duration < 0 or duration > 86_400_000:
+        abort(400, description="Duration must be a non-negative number of milliseconds.")
+    world_id = body.get("world_id")
+    if world_id:
+        require_world(str(world_id))
+    event_id = new_id()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO study_events (id, project_id, world_id, feature, action, payload_json, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (event_id, current_project_id(), world_id, feature, action, json.dumps(payload, ensure_ascii=False), duration, now()))
+    return jsonify({"id": event_id}), 201
+
+
+@app.route("/api/study/ratings", methods=["GET", "POST"])
+def study_ratings():
+    project_id = current_project_id()
+    if request.method == "GET":
+        with connect(app.config["DATABASE"]) as db:
+            rows = db.execute("SELECT * FROM study_ratings WHERE project_id = ? ORDER BY created_at DESC", (project_id,)).fetchall()
+        return jsonify([dict(row) for row in rows])
+    body = json_body()
+    ratings: dict[str, int] = {}
+    for key in ("satisfaction", "creative_control", "ai_helpfulness"):
+        value = body.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1 or value > 5:
+            abort(400, description=f"{key.replace('_', ' ').title()} must be rated from 1 to 5.")
+        ratings[key] = value
+    feedback = clean_text(body.get("feedback"), "Feedback", 2000)
+    rating_id = new_id()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO study_ratings (id, project_id, satisfaction, creative_control, ai_helpfulness, feedback, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (rating_id, project_id, ratings["satisfaction"], ratings["creative_control"], ratings["ai_helpfulness"], feedback, now()))
+    return jsonify({"id": rating_id, **ratings}), 201
+
+
+@app.get("/api/study/metrics")
+def study_metrics():
+    project_id = current_project_id()
+    with connect(app.config["DATABASE"]) as db:
+        events = db.execute("SELECT feature, action, COUNT(*) AS count, COALESCE(SUM(duration_ms), 0) AS duration_ms FROM study_events WHERE project_id = ? GROUP BY feature, action ORDER BY feature, action", (project_id,)).fetchall()
+        ratings = db.execute("SELECT COUNT(*) AS count, ROUND(AVG(satisfaction), 2) AS satisfaction, ROUND(AVG(creative_control), 2) AS creative_control, ROUND(AVG(ai_helpfulness), 2) AS ai_helpfulness FROM study_ratings WHERE project_id = ?", (project_id,)).fetchone()
+    return jsonify({"events": [dict(row) for row in events], "ratings": dict(ratings)})
+
+
+@app.get("/api/study/activity")
+def study_activity():
+    project_id = current_project_id()
+    today = datetime.now(timezone.utc).date()
+    start = today - timedelta(days=6)
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute("SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS saves FROM study_events WHERE project_id = ? AND feature = 'manuscript' AND action = 'save' AND created_at >= ? GROUP BY substr(created_at, 1, 10)", (project_id, start.isoformat())).fetchall()
+    counts = {row["day"]: row["saves"] for row in rows}
+    return jsonify([{"date": (start + timedelta(days=offset)).isoformat(), "saves": counts.get((start + timedelta(days=offset)).isoformat(), 0)} for offset in range(7)])
+
+
+@app.get("/api/study/export.csv")
+def export_study_csv():
+    project_id = current_project_id()
+    with connect(app.config["DATABASE"]) as db:
+        events = db.execute("SELECT feature, action, payload_json, duration_ms, created_at FROM study_events WHERE project_id = ? ORDER BY created_at", (project_id,)).fetchall()
+        ratings = db.execute("SELECT satisfaction, creative_control, ai_helpfulness, feedback, created_at FROM study_ratings WHERE project_id = ? ORDER BY created_at", (project_id,)).fetchall()
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+
+    def safe_cell(value: Any) -> str:
+        text = str(value if value is not None else "")
+        return f"'{text}" if text[:1] in {"=", "+", "-", "@", "\t", "\r"} else text
+
+    writer.writerow(["record_type", "created_at", "feature", "action", "duration_ms", "payload_json", "satisfaction", "creative_control", "ai_helpfulness", "feedback"])
+    for row in events:
+        writer.writerow([safe_cell(value) for value in ["event", row["created_at"], row["feature"], row["action"], row["duration_ms"], row["payload_json"], "", "", "", ""]])
+    for row in ratings:
+        writer.writerow([safe_cell(value) for value in ["rating", row["created_at"], "", "", "", "", row["satisfaction"], row["creative_control"], row["ai_helpfulness"], row["feedback"]]])
+    response = make_response(output.getvalue())
+    response.headers["Content-Type"] = "text/csv; charset=utf-8"
+    response.headers["Content-Disposition"] = "attachment; filename=talechemy-study.csv"
+    return response
+
+
+@app.post("/api/ai/suggestions")
+def unavailable_ai_suggestions():
+    return jsonify({"error": "AI suggestion generation is not enabled in this build. Your original manuscript remains unchanged."}), 503
+
+
+@app.get("/api/worlds/<world_id>/export/story")
+def export_story(world_id: str):
+    world = get_world_detail(world_id)
+    lines = [f"# {world['title']}", f"**{world['genre']}**", "", world["description"], ""]
+    if world["first_spark"]:
+        lines.extend(["## First spark", world["first_spark"], ""])
+    for chapter in world["chapters"]:
+        lines.extend([f"## {chapter['title']}", ""])
+        for scene in chapter["scenes"]:
+            lines.extend([f"### {scene['title']}", "", scene["content"], ""])
+    text = "\n".join(lines)
+    format_type = request.args.get("format", "markdown").lower()
+    if format_type == "txt":
+        response = make_response(re.sub(r"[*#]", "", text))
+        response.headers["Content-Type"] = "text/plain; charset=utf-8"
+        response.headers["Content-Disposition"] = f"attachment; filename=\"{secure_filename(world['title']) or 'talechemy-story'}.txt\""
+        return response
+    if format_type == "pdf":
+        try:
+            from reportlab.lib.pagesizes import A4, LETTER
+            from reportlab.lib.styles import getSampleStyleSheet
+            from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
+            from reportlab.lib.units import inch
+            from xml.sax.saxutils import escape
+        except ImportError:
+            abort(501, description="PDF export dependency is unavailable. Install the requirements to enable PDF export.")
+        from io import BytesIO
+        buffer = BytesIO()
+        with connect(app.config["DATABASE"]) as db:
+            settings_row = db.execute("SELECT settings_json FROM projects WHERE id = ?", (current_project_id(),)).fetchone()
+        export_settings = parse_json(settings_row["settings_json"], {})
+        page_size = LETTER if export_settings.get("page_size") == "Letter" else A4
+        author = export_settings.get("author_name", "")
+        document = SimpleDocTemplate(buffer, pagesize=page_size, rightMargin=0.8 * inch, leftMargin=0.8 * inch, topMargin=0.8 * inch, bottomMargin=0.8 * inch, title=world["title"], author=author)
+        styles = getSampleStyleSheet()
+        story = []
+        include_cover = request.args.get("cover", "1") != "0" and export_settings.get("cover_page", True)
+        if include_cover:
+            story.extend([Spacer(1, 1.8 * inch), Paragraph(escape(world["title"]), styles["Title"]), Paragraph(escape(world["genre"]), styles["Normal"])])
+            if author:
+                story.append(Paragraph(escape(author), styles["Normal"]))
+            if world["description"]:
+                story.append(Paragraph(escape(world["description"]), styles["BodyText"]))
+            story.append(PageBreak())
+        else:
+            story.extend([Paragraph(escape(world["title"]), styles["Title"]), Paragraph(escape(world["genre"]), styles["Normal"])])
+            if author:
+                story.append(Paragraph(escape(author), styles["Normal"]))
+            if world["description"]:
+                story.extend([Paragraph(escape(world["description"]), styles["BodyText"]), Spacer(1, 16)])
+        for chapter in world["chapters"]:
+            story.append(Paragraph(escape(chapter["title"]), styles["Heading1"]))
+            for scene in chapter["scenes"]:
+                story.append(Paragraph(escape(scene["title"]), styles["Heading2"]))
+                for paragraph in scene["content"].splitlines():
+                    if paragraph.strip():
+                        story.append(Paragraph(escape(paragraph), styles["BodyText"]))
+                        story.append(Spacer(1, 6))
+        if export_settings.get("include_characters") and world["characters"]:
+            story.append(Paragraph("Character notes", styles["Heading1"]))
+            for character in world["characters"]:
+                details = [character["role"], character["appearance"], character["personality"], character["motivation"]]
+                story.append(Paragraph(escape(character["name"]), styles["Heading2"]))
+                for detail in details:
+                    if detail:
+                        story.append(Paragraph(escape(detail), styles["BodyText"]))
+        document.build(story)
+        buffer.seek(0)
+        return send_file(buffer, as_attachment=True, download_name=f"{secure_filename(world['title']) or 'talechemy-story'}.pdf", mimetype="application/pdf")
+    response = make_response(text)
+    response.headers["Content-Type"] = "text/markdown; charset=utf-8"
+    response.headers["Content-Disposition"] = f"attachment; filename=\"{secure_filename(world['title']) or 'talechemy-story'}.md\""
+    return response
+
+
+@app.get("/api/worlds/<world_id>/export/comic.pdf")
+def export_comic_pdf(world_id: str):
+    world = get_world_detail(world_id)
+    project_id = current_project_id()
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute("SELECT p.*, s.title AS scene_title FROM panels p JOIN scenes s ON s.id = p.scene_id AND s.project_id = p.project_id WHERE p.world_id = ? AND p.project_id = ? ORDER BY s.updated_at, p.position", (world_id, project_id)).fetchall()
+    try:
+        from reportlab.lib.pagesizes import A4, LETTER
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import Image as PdfImage, Paragraph, SimpleDocTemplate, Spacer
+        from reportlab.lib.units import inch
+        from xml.sax.saxutils import escape
+    except ImportError:
+        abort(501, description="PDF export dependency is unavailable. Install the requirements to enable PDF export.")
+    from io import BytesIO
+    buffer = BytesIO()
+    with connect(app.config["DATABASE"]) as db:
+        settings_row = db.execute("SELECT settings_json FROM projects WHERE id = ?", (project_id,)).fetchone()
+    export_settings = parse_json(settings_row["settings_json"], {})
+    page_size = LETTER if export_settings.get("page_size") == "Letter" else A4
+    document = SimpleDocTemplate(buffer, pagesize=page_size, rightMargin=0.7 * inch, leftMargin=0.7 * inch, topMargin=0.7 * inch, bottomMargin=0.7 * inch, title=f"{world['title']} — Comic Folio", author=export_settings.get("author_name", ""))
+    styles = getSampleStyleSheet()
+    story = [Paragraph(f"{escape(world['title'])} — Comic Folio", styles["Title"]), Spacer(1, 12)]
+    for panel in rows:
+        story.append(Paragraph(f"{escape(panel['scene_title'])} · Panel {panel['position'] + 1}", styles["Heading2"]))
+        if panel["image_upload_id"]:
+            with connect(app.config["DATABASE"]) as db:
+                image_row = db.execute("SELECT stored_name FROM uploads WHERE id = ? AND project_id = ?", (panel["image_upload_id"], project_id)).fetchone()
+            if image_row:
+                image_path = Path(app.config["UPLOAD_FOLDER"]) / project_id / image_row["stored_name"]
+                if image_path.is_file():
+                    story.append(PdfImage(str(image_path), width=6.2 * inch, height=3.6 * inch, kind="proportional"))
+        story.append(Paragraph(escape(panel["description"] or "Illustration not added yet."), styles["BodyText"]))
+        if panel["dialogue"]:
+            story.append(Paragraph(f"Dialogue: {escape(panel['dialogue'])}", styles["BodyText"]))
+        if panel["caption"]:
+            story.append(Paragraph(f"Caption: {escape(panel['caption'])}", styles["BodyText"]))
+        story.append(Spacer(1, 12))
+    document.build(story)
+    buffer.seek(0)
+    return send_file(buffer, as_attachment=True, download_name=f"{secure_filename(world['title']) or 'talechemy'}-comic.pdf", mimetype="application/pdf")
+
+
+@app.delete("/api/workspace")
+def delete_workspace_data():
+    project_id = current_project_id()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+    upload_root = Path(app.config["UPLOAD_FOLDER"]).resolve()
+    project_uploads = (upload_root / project_id).resolve()
+    if project_uploads.is_relative_to(upload_root):
+        shutil.rmtree(project_uploads, ignore_errors=True)
+    session.pop("project_id", None)
+    return jsonify({"deleted": True})
+
+
+@app.errorhandler(413)
+def request_too_large(error):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "The upload is too large. Images must be 5 MB or smaller."}), 413
+    return "The upload is too large.", 413
+
+
+if __name__ == "__main__":
+    app.run(host=os.environ.get("HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "5000")), debug=os.environ.get("FLASK_DEBUG", "0") == "1")
