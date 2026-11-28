@@ -1,7 +1,6 @@
 'use client'
 
 import { useMemo, useState } from 'react'
-import { StudioWorkspace } from '@/components/studio-workspace'
 import {
   BookOpen, ChevronDown, ChevronRight, CircleHelp, Clock3, Compass, Feather,
   FileText, Filter, FolderHeart, Grid2X2, Heart, Lightbulb, ListFilter, Menu,
@@ -71,7 +70,7 @@ export function TalechemyDashboard() {
         <div className="workspace-label">YOUR WORKSPACE</div>
         <nav aria-label="Main navigation" className="side-nav">
           {navItems.map(({ label, icon: Icon }) => (
-            <button key={label} className={`nav-link ${activeNav === label ? 'active' : ''}`} onClick={() => { setActiveNav(label); setNotice('') }}>
+            <button key={label} className={`nav-link ${activeNav === label ? 'active' : ''}`} onClick={() => { setActiveNav(label); if (label !== 'My worlds') setNotice(`${label} is ready for your next chapter.`) }}>
               <Icon size={17} strokeWidth={1.8} /><span>{label}</span>{label === 'My worlds' && <span className="nav-count">{worlds.length}</span>}
             </button>
           ))}
@@ -80,7 +79,7 @@ export function TalechemyDashboard() {
         <button className="nav-link quiet-link" onClick={() => setNotice('Your inspiration shelf is waiting for a little magic.')}><Heart size={17} strokeWidth={1.8} /><span>Inspiration shelf</span></button>
         <button className="nav-link quiet-link" onClick={() => setNotice('Your preferences are all in one peaceful place.')}><Settings2 size={17} strokeWidth={1.8} /><span>Preferences</span></button>
         <div className="sidebar-spacer" />
-        <div className="sidebar-note"><span className="note-icon"><Sparkles size={16} /></span><p><strong>A little goes a long way.</strong><br />Your stories are growing, one page at a time.</p><span className="note-sparkle"><Sparkles size={14} aria-hidden="true" /></span></div>
+        <div className="sidebar-note"><span className="note-icon"><Sparkles size={16} /></span><p><strong>A little goes a long way.</strong><br />Your stories are growing, one page at a time.</p><span className="note-sparkle">✳</span></div>
         <div className="profile-row"><div className="avatar">A</div><div className="profile-copy"><strong>Alex Morgan</strong><span>Free plan</span></div><button className="icon-button profile-more" aria-label="Profile options"><MoreHorizontal size={19} /></button></div>
       </aside>
 
@@ -91,8 +90,7 @@ export function TalechemyDashboard() {
         </header>
 
         <div className="page-content">
-          {activeNav === 'My worlds' ? <>
-          <div className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line" /> SATURDAY, NOVEMBER 28, 2026</div><h1>Good morning, Alex <span className="wave"><Sparkles size={18} aria-hidden="true" /></span></h1><p className="intro">Your next favorite story is just a few words away.</p></div><button className="create-button" onClick={() => setCreateOpen(true)}><Plus size={18} /> Create a world</button></div>
+          <div className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line" /> TUESDAY, OCTOBER 24, 2024</div><h1>Good morning, Alex <span className="wave">✳</span></h1><p className="intro">Your next favorite story is just a few words away.</p></div><button className="create-button" onClick={() => setCreateOpen(true)}><Plus size={18} /> Create a world</button></div>
 
           <section className="continue-card" aria-label="Continue writing spotlight">
             <img className="continue-art" src={worlds[0]?.image || '/worlds/whispering-woods.png'} alt="Watercolor illustration of a traveler in an enchanted forest" />
@@ -110,8 +108,7 @@ export function TalechemyDashboard() {
           </section>
 
           <section className="bottom-row"><article className="prompt-card"><div className="prompt-top"><span className="prompt-icon"><WandSparkles size={17} /></span><span className="prompt-label">A SPARK FOR LATER</span><button className="icon-button prompt-more" aria-label="More prompt options"><MoreHorizontal size={18} /></button></div><p>What if the moon kept a library of every dream people forgot?</p><button className="prompt-action" onClick={() => { setCreateOpen(true); setNotice('A new world can begin with this spark.') }}>Plant this seed <ArrowUpRight size={14} /></button><div className="prompt-orb orb-one"/><div className="prompt-orb orb-two"/></article><article className="health-card"><div className="health-title"><span className="health-check"><Sparkles size={15} /></span><div><span className="prompt-label">YOUR STORY GARDEN</span><h3>Growing beautifully</h3></div><button className="icon-button health-more" aria-label="Story insights"><MoreHorizontal size={18} /></button></div><p>You’ve shown up for your stories <strong>4 days this week.</strong> Keep following that thread.</p><div className="week-dots" aria-label="Four writing days this week"><span className="filled"/><span className="filled"/><span/><span className="filled"/><span className="filled"/><span/><span/></div><div className="week-labels"><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span></div></article></section>
-          <footer className="page-footer"><span>Made for the stories only you can tell.</span><span>Take your time. <span className="footer-star"><Sparkles size={11} aria-hidden="true" /></span></span></footer>
-          </> : <StudioWorkspace activeNav={activeNav} onBack={() => setActiveNav('My worlds')} />}
+          <footer className="page-footer"><span>Made for the stories only you can tell.</span><span>Take your time. <span className="footer-star">✳</span></span></footer>
         </div>
       </section>
 
