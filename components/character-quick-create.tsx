@@ -8,12 +8,14 @@ interface CharacterQuickCreateProps {
   open: boolean
   onClose: () => void
   worldId?: string
+  worldArtStyle?: string
   onCreated?: (character: any) => void
 }
 
-export function CharacterQuickCreate({ open, onClose, worldId, onCreated }: CharacterQuickCreateProps) {
+export function CharacterQuickCreate({ open, onClose, worldId, worldArtStyle, onCreated }: CharacterQuickCreateProps) {
   const [saved, setSaved] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
   const [name, setName] = useState('')
   const [role, setRole] = useState('Supporting character')
   const [appearance, setAppearance] = useState('')
@@ -23,36 +25,29 @@ export function CharacterQuickCreate({ open, onClose, worldId, onCreated }: Char
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault()
     if (!name.trim()) return
+    if (!worldId) {
+      setError('Open a world before adding a character.')
+      return
+    }
 
     setSaving(true)
+    setError('')
     try {
-      if (worldId) {
-        const char = await api.createCharacter(worldId, {
-          name: name.trim(),
-          role,
-          appearance: appearance.trim(),
-          personality: 'Observant · guarded · thoughtful',
-          motivation: 'To find their own place in the story',
-        })
-        setSaved(true)
-        onCreated?.(char)
-        setTimeout(() => {
-          onClose()
-          setName('')
-          setAppearance('')
-          setSaved(false)
-        }, 600)
-      } else {
-        setSaved(true)
-        setTimeout(() => {
-          onClose()
-          setName('')
-          setAppearance('')
-          setSaved(false)
-        }, 600)
-      }
+      const char = await api.createCharacter(worldId, {
+        name: name.trim(),
+        role,
+        appearance: appearance.trim(),
+      })
+      setSaved(true)
+      onCreated?.(char)
+      window.setTimeout(() => {
+        onClose()
+        setName('')
+        setAppearance('')
+        setSaved(false)
+      }, 600)
     } catch (err) {
-      console.error('Failed to create character:', err)
+      setError(err instanceof Error ? err.message : 'The character could not be saved.')
     } finally {
       setSaving(false)
     }
@@ -71,7 +66,7 @@ export function CharacterQuickCreate({ open, onClose, worldId, onCreated }: Char
         <form onSubmit={handleSubmit}>
           <label className="form-label">
             Name
-            <input required autoFocus placeholder="What do they go by?" value={name} onChange={(event) => { setName(event.target.value); setSaved(false) }}/>
+            <input required autoFocus placeholder="What do they go by?" value={name} onChange={(event) => { setName(event.target.value); setSaved(false); setError('') }}/>
           </label>
           <label className="form-label">
             Their place in the story
@@ -89,9 +84,11 @@ export function CharacterQuickCreate({ open, onClose, worldId, onCreated }: Char
           </label>
           <div className="quick-style-preview">
             <span className="quick-style-avatar">{name.trim().charAt(0).toUpperCase() || '?'}</span>
-            <span><strong>Portrait style</strong><small>Watercolor storybook · matches this world</small></span>
+            <span><strong>Visual reference</strong><small>{worldArtStyle ? `${worldArtStyle} · this world's art style` : 'Saved with the character'}</small></span>
             <Sparkles size={15}/>
           </div>
+          {error && <p className="quick-error">{error}</p>}
+          {!worldId && <p className="muted">Open a world from My worlds before adding someone to its cast.</p>}
           <button className="create-button quick-save" type="submit" disabled={saving || !name.trim()}>
             {saved ? <Check size={15}/> : <Sparkles size={15}/>} {saving ? 'Adding...' : saved ? 'Character added' : 'Add to the cast'}
           </button>

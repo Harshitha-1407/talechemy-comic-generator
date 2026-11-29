@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { Check, Glasses, Palette, RefreshCw, Sparkles } from 'lucide-react'
+import { Check, Glasses, Palette, Sparkles } from 'lucide-react'
 
 const hairStyles = ['Loose waves', 'Soft braid', 'Tucked bob']
 const hairColors = [
@@ -43,7 +43,7 @@ const skinFilters: Record<string, string> = {
 
 interface CharacterVisualCustomizerProps {
   character?: any
-  onSave?: (visual: any) => void
+  onSave?: (visual: any) => void | Promise<void>
 }
 
 export function CharacterVisualCustomizer({ character, onSave }: CharacterVisualCustomizerProps) {
@@ -60,16 +60,26 @@ export function CharacterVisualCustomizer({ character, onSave }: CharacterVisual
   const [accessories, setAccessories] = useState<string[]>(initial.accessories || ['Brass compass'])
   const [artStyle, setArtStyle] = useState(initial.art_style || 'Watercolor storybook')
   const [saved, setSaved] = useState(false)
-  const [refreshed, setRefreshed] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
 
-  const characterName = character?.name || 'Mara Venn'
+  const characterName = character?.name || 'this character'
+
+  function markChanged() {
+    setSaved(false)
+    setError('')
+  }
 
   function toggleAccessory(item: string) {
     setAccessories((current) => current.includes(item) ? current.filter((value) => value !== item) : [...current, item])
-    setSaved(false)
+    markChanged()
   }
 
-  function handleSave() {
+  async function handleSave() {
+    if (!character?.id) {
+      setError('Add the character to a world before saving a look.')
+      return
+    }
     const visual = {
       hairstyle: hairStyle,
       hair_length: hairLength,
@@ -83,8 +93,16 @@ export function CharacterVisualCustomizer({ character, onSave }: CharacterVisual
       accessories,
       art_style: artStyle,
     }
-    onSave?.(visual)
-    setSaved(true)
+    setSaving(true)
+    try {
+      await onSave?.(visual)
+      setSaved(true)
+      setError('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'The character look could not be saved.')
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
@@ -95,105 +113,111 @@ export function CharacterVisualCustomizer({ character, onSave }: CharacterVisual
           <h2 id="visual-customizer-title">A face that feels like {characterName.split(' ')[0]}.</h2>
           <p>Small details make a character unmistakably your own.</p>
         </div>
-        <span className="visual-sync"><span/> Consistent across scenes</span>
+        <span className="visual-sync"><span/> Saved reference</span>
       </div>
       <div className="visual-editor-grid">
         <div className={`portrait-preview art-${artStyle === 'Ink & wash' ? 'ink' : artStyle === 'Soft pastel' ? 'pastel' : 'watercolor'}`}>
-          <img
-            src={character?.portrait_url || '/worlds/mara-portrait.png'}
-            alt={`Illustrated portrait preview of ${characterName}`}
-            style={{
-              filter: `${filters[hairColor] || ''} ${eyeFilters[eyeColor] || ''} ${skinFilters[skinTone] || ''}`,
-              transform: hairStyle === 'Soft braid' ? 'scale(1.025)' : hairStyle === 'Tucked bob' ? 'scale(1.045)' : 'scale(1)',
-            }}
-          />
+          {character?.portrait_url ? (
+            <img
+              src={character.portrait_url}
+              alt={`Saved portrait of ${characterName}`}
+              style={{
+                filter: `${filters[hairColor] || ''} ${eyeFilters[eyeColor] || ''} ${skinFilters[skinTone] || ''}`,
+                transform: hairStyle === 'Soft braid' ? 'scale(1.025)' : hairStyle === 'Tucked bob' ? 'scale(1.045)' : 'scale(1)',
+              }}
+            />
+          ) : (
+            <div className="portrait-reference-placeholder" aria-label={`Visual reference for ${characterName}`}>
+              <span>{characterName.charAt(0).toUpperCase()}</span>
+              <small>No portrait image saved</small>
+            </div>
+          )}
           <div className="portrait-vignette" />
-          <span className="portrait-live"><span/> LIVE PREVIEW</span>
+          <span className="portrait-live"><span/> REFERENCE PREVIEW</span>
           {accessories.includes('Round glasses') && <span className="portrait-glasses" aria-label="Round glasses selected"><Glasses size={22}/></span>}
           {accessories.includes('Star pin') && <span className="portrait-star-pin" aria-label="Star pin selected"><Sparkles size={13}/></span>}
           <div className="portrait-preview-caption">
-            <span>{characterName.toUpperCase()} · CHARACTER PORTRAIT</span>
+            <span>{characterName.toUpperCase()} · CHARACTER REFERENCE</span>
             <strong>{expression}</strong>
             <small>{hairLength} {hairStyle} · {hairColor} hair · {eyeShape} {eyeColor} eyes</small>
             <small>{skinTone} · {facialDetail} · {outfit}{accessories.length ? ` · ${accessories.join(', ')}` : ''}</small>
           </div>
-          {refreshed && <span className="portrait-refreshed"><Check size={12}/> Portrait refreshed</span>}
         </div>
         <div className="look-controls">
           <div className="look-control">
             <div className="look-label"><strong>Hairstyle</strong><span>{hairStyle}</span></div>
             <div className="look-pills" role="group" aria-label="Hairstyle">
-              {hairStyles.map((style) => <button key={style} className={hairStyle === style ? 'chosen' : ''} aria-pressed={hairStyle === style} onClick={() => { setHairStyle(style); setSaved(false) }}>{style}</button>)}
+              {hairStyles.map((style) => <button key={style} className={hairStyle === style ? 'chosen' : ''} aria-pressed={hairStyle === style} onClick={() => { setHairStyle(style); markChanged() }}>{style}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Hair length</strong><span>{hairLength}</span></div>
             <div className="look-pills compact" role="group" aria-label="Hair length">
-              {['Short', 'Shoulder length', 'Long'].map((item) => <button key={item} className={hairLength === item ? 'chosen' : ''} aria-pressed={hairLength === item} onClick={() => { setHairLength(item); setSaved(false) }}>{item}</button>)}
+              {['Short', 'Shoulder length', 'Long'].map((item) => <button key={item} className={hairLength === item ? 'chosen' : ''} aria-pressed={hairLength === item} onClick={() => { setHairLength(item); markChanged() }}>{item}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Hair color</strong><span>{hairColor}</span></div>
             <div className="swatch-list" role="group" aria-label="Hair color">
-              {hairColors.map((item) => <button key={item.name} className={`color-swatch ${hairColor === item.name ? 'chosen' : ''}`} style={{ '--swatch': item.color } as React.CSSProperties} aria-label={item.name} aria-pressed={hairColor === item.name} onClick={() => { setHairColor(item.name); setSaved(false) }}>{hairColor === item.name && <Check size={12}/>}</button>)}
+              {hairColors.map((item) => <button key={item.name} className={`color-swatch ${hairColor === item.name ? 'chosen' : ''}`} style={{ '--swatch': item.color } as React.CSSProperties} aria-label={item.name} aria-pressed={hairColor === item.name} onClick={() => { setHairColor(item.name); markChanged() }}>{hairColor === item.name && <Check size={12}/>}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Eye shape</strong><span>{eyeShape}</span></div>
             <div className="look-pills compact" role="group" aria-label="Eye shape">
-              {['Almond', 'Round', 'Hooded'].map((item) => <button key={item} className={eyeShape === item ? 'chosen' : ''} aria-pressed={eyeShape === item} onClick={() => { setEyeShape(item); setSaved(false) }}>{item}</button>)}
+              {['Almond', 'Round', 'Hooded'].map((item) => <button key={item} className={eyeShape === item ? 'chosen' : ''} aria-pressed={eyeShape === item} onClick={() => { setEyeShape(item); markChanged() }}>{item}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Eye color</strong><span>{eyeColor}</span></div>
             <div className="swatch-list" role="group" aria-label="Eye color">
-              {eyeColors.map((item) => <button key={item.name} className={`color-swatch ${eyeColor === item.name ? 'chosen' : ''}`} style={{ '--swatch': item.color } as React.CSSProperties} aria-label={item.name} aria-pressed={eyeColor === item.name} onClick={() => { setEyeColor(item.name); setSaved(false) }}>{eyeColor === item.name && <Check size={12}/>}</button>)}
+              {eyeColors.map((item) => <button key={item.name} className={`color-swatch ${eyeColor === item.name ? 'chosen' : ''}`} style={{ '--swatch': item.color } as React.CSSProperties} aria-label={item.name} aria-pressed={eyeColor === item.name} onClick={() => { setEyeColor(item.name); markChanged() }}>{eyeColor === item.name && <Check size={12}/>}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Skin tone</strong><span>{skinTone}</span></div>
             <div className="swatch-list" role="group" aria-label="Skin tone">
-              {skinTones.map((item) => <button key={item.name} className={`color-swatch skin-swatch ${skinTone === item.name ? 'chosen' : ''}`} style={{ '--swatch': item.color } as React.CSSProperties} aria-label={item.name} aria-pressed={skinTone === item.name} onClick={() => { setSkinTone(item.name); setSaved(false) }}>{skinTone === item.name && <Check size={12}/>}</button>)}
+              {skinTones.map((item) => <button key={item.name} className={`color-swatch skin-swatch ${skinTone === item.name ? 'chosen' : ''}`} style={{ '--swatch': item.color } as React.CSSProperties} aria-label={item.name} aria-pressed={skinTone === item.name} onClick={() => { setSkinTone(item.name); markChanged() }}>{skinTone === item.name && <Check size={12}/>}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Facial details</strong><span>{facialDetail}</span></div>
             <div className="look-pills compact" role="group" aria-label="Facial details">
-              {['Soft freckles', 'Beauty mark', 'Clean features'].map((item) => <button key={item} className={facialDetail === item ? 'chosen' : ''} aria-pressed={facialDetail === item} onClick={() => { setFacialDetail(item); setSaved(false) }}>{item}</button>)}
+              {['Soft freckles', 'Beauty mark', 'Clean features'].map((item) => <button key={item} className={facialDetail === item ? 'chosen' : ''} aria-pressed={facialDetail === item} onClick={() => { setFacialDetail(item); markChanged() }}>{item}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Expression</strong><span>{expression}</span></div>
             <div className="look-pills compact" role="group" aria-label="Expression">
-              {['Thoughtful', 'Curious', 'Resolute'].map((item) => <button key={item} className={expression === item ? 'chosen' : ''} aria-pressed={expression === item} onClick={() => { setExpression(item); setSaved(false) }}>{item}</button>)}
+              {['Thoughtful', 'Curious', 'Resolute'].map((item) => <button key={item} className={expression === item ? 'chosen' : ''} aria-pressed={expression === item} onClick={() => { setExpression(item); markChanged() }}>{item}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Signature outfit</strong><span>{outfit}</span></div>
             <div className="look-pills compact" role="group" aria-label="Signature outfit">
-              {['Field coat', 'Travel cloak', 'Market dress'].map((item) => <button key={item} className={outfit === item ? 'chosen' : ''} aria-pressed={outfit === item} onClick={() => { setOutfit(item); setSaved(false) }}>{item}</button>)}
+              {['Field coat', 'Travel cloak', 'Market dress'].map((item) => <button key={item} className={outfit === item ? 'chosen' : ''} aria-pressed={outfit === item} onClick={() => { setOutfit(item); markChanged() }}>{item}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Accessories</strong><span>Choose the little things</span></div>
             <div className="look-pills compact" role="group" aria-label="Accessories">
-              {['Brass compass', 'Round glasses', 'Star pin'].map((item) => <button key={item} className={accessories.includes(item) ? 'chosen' : ''} aria-pressed={accessories.includes(item)} onClick={() => { toggleAccessory(item) }}>{item}</button>)}
+              {['Brass compass', 'Round glasses', 'Star pin'].map((item) => <button key={item} className={accessories.includes(item) ? 'chosen' : ''} aria-pressed={accessories.includes(item)} onClick={() => toggleAccessory(item)}>{item}</button>)}
             </div>
           </div>
           <div className="look-control">
             <div className="look-label"><strong>Art style</strong><span>{artStyle}</span></div>
             <div className="look-pills compact" role="group" aria-label="Art style">
-              {['Watercolor storybook', 'Ink & wash', 'Soft pastel'].map((item) => <button key={item} className={artStyle === item ? 'chosen' : ''} aria-pressed={artStyle === item} onClick={() => { setArtStyle(item); setSaved(false) }}>{item}</button>)}
+              {['Watercolor storybook', 'Ink & wash', 'Soft pastel'].map((item) => <button key={item} className={artStyle === item ? 'chosen' : ''} aria-pressed={artStyle === item} onClick={() => { setArtStyle(item); markChanged() }}>{item}</button>)}
             </div>
           </div>
         </div>
       </div>
       <div className="visual-customizer-footer">
-        <p><Sparkles size={14}/> These choices are a guide for a consistent portrait across panels.</p>
+        <p><Sparkles size={14}/> These choices are saved as a reference for consistency. Portrait generation is not configured.</p>
+        {error && <p className="quick-error">{error}</p>}
         <div>
-          <button className="studio-outline" onClick={() => { setRefreshed(!refreshed); setSaved(false) }}><RefreshCw size={13}/> Generate portrait</button>
-          <button className="create-button visual-save" onClick={handleSave}>
-            <Check size={14}/> {saved ? 'Look saved' : 'Save character look'}
+          <button className="create-button visual-save" onClick={() => void handleSave()} disabled={saving || !character?.id}>
+            <Check size={14}/> {saving ? 'Saving…' : saved ? 'Look saved' : 'Save character look'}
           </button>
         </div>
       </div>

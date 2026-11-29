@@ -166,11 +166,49 @@ class TalechemyApiTests(unittest.TestCase):
         self.assertIn(b"manuscript,save,1200", response.data)
         response.close()
 
-    def test_bad_titles_and_ai_provider_state_are_explicit(self):
+    def test_bad_titles_and_ai_workshop_keeps_the_original_separate(self):
         self.assertEqual(self.client.post("/api/worlds", json={"title": " "}).status_code, 400)
-        response = self.client.post("/api/ai/suggestions", json={"feature": "rewrite"})
-        self.assertEqual(response.status_code, 503)
-        self.assertIn("not enabled", response.get_json()["error"])
+        self.assertEqual(self.client.post("/api/ai/suggestions", json={"feature": "rewrite"}).status_code, 400)
+        world = self.create_world()
+        scene_id = world["chapters"][0]["scenes"][0]["id"]
+        original = "The compass pointed north behind her."
+        self.client.patch(f"/api/scenes/{scene_id}", json={"content": original})
+        response = self.client.post("/api/ai/suggestions", json={
+            "feature": "Rewrite selection", "world_id": world["id"], "scene_id": scene_id,
+            "selection": original,
+        })
+        self.assertEqual(response.status_code, 201)
+        suggestion = response.get_json()
+        self.assertEqual(suggestion["source"], "local")
+        self.assertGreaterEqual(len(suggestion["options"]), 2)
+        regenerated = self.client.post(f"/api/ai/suggestions/{suggestion['id']}/regenerate").get_json()
+        self.assertEqual(regenerated["regenerate_count"], 1)
+        decision = self.client.post(f"/api/ai/suggestions/{suggestion['id']}/decision", json={
+            "decision": "accepted", "text": suggestion["options"][0]["text"],
+        })
+        self.assertEqual(decision.status_code, 200)
+        self.assertEqual(decision.get_json()["decision"], "accepted")
+        self.assertEqual(self.client.get(f"/api/scenes/{scene_id}").get_json()["content"], original)
+        metrics = self.client.get("/api/study/metrics").get_json()
+        actions = {event["action"] for event in metrics["events"] if event["feature"] == "ai"}
+        self.assertTrue({"request", "regenerate", "accepted"}.issubset(actions))
+
+    def test_panel_generation_regeneration_and_image_export(self):
+        world = self.create_world()
+        scene_id = world["chapters"][0]["scenes"][0]["id"]
+        self.client.patch(f"/api/scenes/{scene_id}", json={"content": "A lantern appeared. Mara stepped closer. The map went still."})
+        response = self.client.post(f"/api/scenes/{scene_id}/panels/generate", json={"count": 3})
+        self.assertEqual(response.status_code, 201)
+        panels = response.get_json()
+        self.assertEqual(len(panels), 3)
+        self.assertTrue(all(panel["image_url"] for panel in panels))
+        regenerated = self.client.post(f"/api/panels/{panels[0]['id']}/regenerate", json={"variant": 7})
+        self.assertEqual(regenerated.status_code, 200)
+        self.assertNotEqual(regenerated.get_json()["image_url"], panels[0]["image_url"])
+        image_response = self.client.get(f"/api/panels/{panels[1]['id']}/image")
+        self.assertEqual(image_response.status_code, 200)
+        image_response.close()
+        self.assertEqual(len(self.client.get(f"/api/scenes/{scene_id}/panels").get_json()), 3)
 
     def test_scene_delete_clears_continue_writing_pointer(self):
         world = self.create_world()

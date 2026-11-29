@@ -3,7 +3,7 @@ const shell = document.getElementById('app-shell')
 const modalRoot = document.getElementById('modal-root')
 const drawerRoot = document.getElementById('drawer-root')
 const toastRoot = document.getElementById('toast-root')
-const state = { project: null, worlds: [], world: null, view: 'home', sceneId: null, characterId: null, panelId: null, panels: [], settings: {}, filter: 'All', sort: 'Recent', search: '', selectedExcerpt: '', museTool: 'Brainstorm', theme: 'light', saveTimer: null, saveRequest: null, notificationsOpen: false, fullScreen: false, insightData: null, viewStartedAt: Date.now(), undoStack: [], redoStack: [], historySceneId: null, lastEditorValue: '', collapsedChapters: new Set() }
+const state = { project: null, worlds: [], world: null, view: 'home', sceneId: null, characterId: null, panelId: null, panels: [], settings: {}, filter: 'All', sort: 'Recent', search: '', selectedExcerpt: '', museTool: 'Brainstorm', theme: 'light', saveTimer: null, saveRequest: null, notificationsOpen: false, fullScreen: false, insightData: null, ai: null, viewStartedAt: Date.now(), undoStack: [], redoStack: [], historySceneId: null, lastEditorValue: '', collapsedChapters: new Set() }
 let coverPreviewUrl = null
 const navigationNames = { home: 'My worlds', world: 'World overview', characters: 'The Cast', manuscript: 'Manuscript', muse: 'The Muse', comic: 'Comic studio', insights: 'Insights & folio', inspiration: 'Inspiration shelf', settings: 'Preferences & study' }
 
@@ -35,6 +35,7 @@ function setSaveState(value, label) {
 }
 
 function notify(message, type = 'success') {
+  if (state.settings?.notifications === false && type !== 'error') return
   const toast = document.createElement('div')
   toast.className = `toast ${type}`
   toast.setAttribute('role', type === 'error' ? 'alert' : 'status')
@@ -85,6 +86,9 @@ async function loadWorkspace() {
     document.getElementById('workspace-name').textContent = data.project.name || 'My workspace'
     document.getElementById('profile-name').textContent = state.settings.author_name || 'Story keeper'
     document.getElementById('world-count').textContent = String(state.worlds.length)
+    const recentCount = state.worlds.filter((world) => Date.now() - new Date(world.updated_at || 0).getTime() < 86400000).length
+    const badge = document.getElementById('notification-count')
+    if (badge) badge.textContent = String(recentCount)
     const selected = state.worlds.find((world) => world.id === state.world?.id) || state.worlds[0] || null
     state.world = selected ? await api(`/api/worlds/${selected.id}`) : null
     if (state.world && !state.sceneId) state.sceneId = state.world.last_scene_id || state.world.chapters[0]?.scenes[0]?.id || null
@@ -276,17 +280,118 @@ function renderMuse() {
   if (!state.world) { screen.innerHTML = requireWorldScreen('Open the Muse'); return }
   const scene = currentScene()
   const excerpt = state.selectedExcerpt || scene?.content || ''
-  const tools = ['Brainstorm','Plot alternatives','Dialogue','Continue scene','Rewrite selection','Improve description','Summarize chapter','Scene description','Character help']
-  screen.innerHTML = `<div class="section-head"><div><span class="section-kicker">THE MUSE · ${escapeHtml(state.world.title.toUpperCase())}</span><h1>Invite ideas. Keep the pen.</h1><p>The Muse never edits your manuscript in place. Review a suggestion before deciding what to do with it.</p></div><button class="secondary-button" data-view="manuscript">< Back to manuscript</button></div><div class="toolbar"><div class="filter-row">${tools.map((tool) => `<button class="filter-button ${state.museTool === tool ? 'selected' : ''}" data-action="muse-tool" data-tool="${escapeHtml(tool)}">${escapeHtml(tool)}</button>`).join('')}</div></div><div class="muse-layout"><article class="panel muse-card"><div class="section-kicker">YOUR ORIGINAL · ${escapeHtml(scene?.title || 'No scene selected')}</div><h2>This remains untouched.</h2><div class="muse-original">${excerpt ? escapeHtml(excerpt) : '<span class="muted">Select a passage in the manuscript to bring it here, or write in the canvas first.</span>'}</div><p class="muted">Context: ${escapeHtml(state.world.title)} · ${state.world.characters.length} saved characters · ${escapeHtml(state.world.art_style)}</p><button class="secondary-button" data-view="manuscript">Edit original in manuscript</button></article><article class="panel muse-card"><div class="section-kicker">A SEPARATE SUGGESTION</div><h2>${escapeHtml(state.museTool)}</h2><div class="not-configured"><strong>AI generation is not enabled in this build.</strong><br>No generated text is fabricated. A server-side provider integration must be added before suggestions can be requested. Your original writing is not changed.</div><div class="muse-suggestion" id="muse-suggestion">No suggestion has been generated. After a server-side AI provider is integrated, options will appear here separately for review.</div><div class="inline-actions muse-decisions"><button class="primary-button" data-action="request-ai" ${excerpt ? '' : 'disabled'}>Request suggestions</button><button class="secondary-button" disabled>Accept</button><button class="secondary-button" disabled>Edit</button><button class="danger-button" disabled>Reject</button><button class="secondary-button" disabled>Regenerate</button></div></article></div>`
+  const tools = ['Brainstorm','Plot alternatives','Twist','Conflict','Dialogue','Continue scene','Rewrite selection','Improve description','Summarize chapter','Scene description','Character help','Relationship progression']
+  const ai = state.ai
+  const selectedIndex = ai?.index || 0
+  const chosen = ai?.options?.[selectedIndex]?.text || ''
+  screen.innerHTML = `<div class="section-head"><div><span class="section-kicker">THE MUSE · ${escapeHtml(state.world.title.toUpperCase())}</span><h1>Invite ideas. Keep the pen.</h1><p>Ideas are generated from your saved world and kept separate. Nothing is written into the manuscript until you accept it.</p></div><button class="secondary-button" data-view="manuscript">< Back to manuscript</button></div><div class="toolbar"><div class="filter-row">${tools.map((tool) => `<button class="filter-button ${state.museTool === tool ? 'selected' : ''}" data-action="muse-tool" data-tool="${escapeHtml(tool)}">${escapeHtml(tool)}</button>`).join('')}</div></div><div class="muse-layout"><article class="panel muse-card"><div class="section-kicker">YOUR ORIGINAL · ${escapeHtml(scene?.title || 'No scene selected')}</div><h2>This remains untouched.</h2><div class="muse-original">${excerpt ? escapeHtml(excerpt) : '<span class="muted">Select a passage in the manuscript to bring it here, or write in the canvas first.</span>'}</div><p class="muted">Context: ${escapeHtml(state.world.title)} · ${state.world.characters.length} saved characters · ${escapeHtml(state.world.art_style)}</p><button class="secondary-button" data-view="manuscript">Edit original in manuscript</button></article><article class="panel muse-card"><div class="section-kicker">A SEPARATE SUGGESTION</div><h2>${escapeHtml(state.museTool)}</h2><p class="muted">${ai ? escapeHtml(ai.source_label || 'Ideas grounded in your saved story.') : 'Choose a tool and request ideas. Your original text is never replaced automatically.'}</p><div class="muse-suggestion" id="muse-suggestion">${ai && ai.options?.length ? ai.options.map((option, index) => `<button class="suggestion-option ${selectedIndex === index ? 'selected' : ''}" data-action="select-ai-option" data-index="${index}"><span>0${index + 1}</span>${escapeHtml(option.text)}</button>`).join('') : '<span class="muted">No suggestions yet.</span>'}</div>${ai && ai.decision ? `<p class="muted">Decision recorded: ${escapeHtml(ai.decision)}.</p>` : ''}<div class="inline-actions muse-decisions"><button class="primary-button" data-action="request-ai">${ai ? 'New request' : 'Request suggestions'}</button><button class="secondary-button" data-action="regenerate-ai" ${ai ? '' : 'disabled'}>Regenerate</button><button class="primary-button" data-action="accept-ai" ${chosen ? '' : 'disabled'}>Accept</button><button class="secondary-button" data-action="edit-ai" ${chosen ? '' : 'disabled'}>Edit</button><button class="danger-button" data-action="reject-ai" ${chosen && !ai?.decision ? '' : 'disabled'}>Reject</button></div></article></div>`
+}
+
+async function requestAi(feature, selectionOverride = null) {
+  state.museTool = feature
+  if (!state.world) return notify('Create or open a world first.', 'error')
+  if (!selectionOverride) state.selectedExcerpt = document.getElementById('scene-content')?.value || state.selectedExcerpt || ''
+  const started = Date.now()
+  const suggestionBox = document.getElementById('muse-suggestion')
+  if (suggestionBox) suggestionBox.innerHTML = '<span class="muted">Gathering ideas from your saved world…</span>'
+  try {
+    const result = await api('/api/ai/suggestions', { method: 'POST', body: JSON.stringify({
+      feature, world_id: state.world.id, scene_id: state.sceneId,
+      selection: selectionOverride ?? state.selectedExcerpt, duration_ms: Date.now() - started,
+    }) })
+    state.ai = { id: result.id, options: result.options, index: 0, source_label: result.source_label, decision: null }
+    await track('muse', 'request', { feature, world_id: state.world.id, suggestion_id: result.id }, Date.now() - started)
+    if (state.view === 'muse') renderMuse()
+    return result
+  } catch (error) {
+    if (state.view === 'muse') {
+      const target = document.getElementById('muse-suggestion')
+      if (target) target.innerHTML = `<span class="muted">${escapeHtml(error.message)}</span>`
+    }
+    notify(error.message, 'error')
+    return null
+  }
+}
+
+async function regenerateAi() {
+  if (!state.ai?.id) return
+  try {
+    const result = await api(`/api/ai/suggestions/${state.ai.id}/regenerate`, { method: 'POST', body: '{}' })
+    state.ai = { ...state.ai, options: result.options, index: 0, decision: null }
+    renderMuse()
+    notify('A different set of ideas is ready.')
+  } catch (error) { notify(error.message, 'error') }
+}
+
+async function decideAi(decision) {
+  if (!state.ai?.id || !state.ai.options?.length) return
+  let text = state.ai.options[state.ai.index]?.text || ''
+  if (decision === 'edited') {
+    const edited = window.prompt('Edit this idea before keeping it. Your manuscript is still unchanged.', text)
+    if (edited === null) return
+    text = edited.trim()
+    if (!text) return notify('The edited idea cannot be empty.', 'error')
+  }
+  if (decision === 'rejected' && !window.confirm('Reject these suggestions?')) return
+  if (decision === 'accepted' && !window.confirm('Add this idea to the scene? The original text stays in its version history.')) return
+  try {
+    const updated = await api(`/api/ai/suggestions/${state.ai.id}/decision`, { method: 'POST', body: JSON.stringify({ decision, text }) })
+    state.ai = { ...state.ai, decision: updated.decision }
+    if (decision === 'accepted') {
+      const scene = currentScene()
+      if (scene) {
+        const original = scene.content || ''
+        await api(`/api/scenes/${scene.id}`, { method: 'PATCH', body: JSON.stringify({ content: original ? `${original.trimEnd()}\n\n${text}` : text }) })
+        await refreshWorld(state.world.id)
+      }
+      notify('Idea added to the scene. Your earlier text is in the scene history.')
+    } else if (decision === 'edited') {
+      notify('Edited idea saved with your decision. Copy it into the manuscript when you are ready.')
+    } else {
+      notify('Suggestion rejected. Your writing was not changed.')
+    }
+    renderMuse()
+  } catch (error) { notify(error.message, 'error') }
 }
 
 function renderComic() {
   if (!state.world) { screen.innerHTML = requireWorldScreen('Open comic studio'); return }
   const scene = currentScene()
-  const panel = state.panels.find((item) => item.id === state.panelId) || state.panels[0] || null
-  if (panel && !state.panelId) state.panelId = panel.id
-  const activePanel = state.panels.find((item) => item.id === state.panelId) || panel
-  screen.innerHTML = `<div class="section-head"><div><span class="section-kicker">THE PANEL PRESS · ${escapeHtml(state.world.title.toUpperCase())}</span><h1>A scene, frame by frame.</h1><p>Panel order, captions, dialogue, and art notes are saved per scene.</p></div><div class="inline-actions"><button class="secondary-button" data-action="toggle-layout">${state.panels[0]?.layout === 'Vertical Webtoon' ? 'Switch to grid' : 'Vertical webtoon'}</button><button class="primary-button" data-action="add-panel" ${scene ? '' : 'disabled'}>+ Add panel</button></div></div><div class="comic-toolbar"><label class="field"><span>Scene</span><select id="comic-scene-select">${state.world.chapters.flatMap((chapter) => chapter.scenes.map((item) => `<option value="${item.id}" ${item.id === scene?.id ? 'selected' : ''}>${escapeHtml(chapter.title)} · ${escapeHtml(item.title)}</option>`)).join('')}</select></label><button class="secondary-button" data-action="generate-panels" disabled title="Connect a server-side image generation provider to enable this action">Generate panels · provider needed</button></div>${state.panels.length ? `<div class="panel-grid ${state.panels[0]?.layout === 'Vertical Webtoon' ? 'webtoon' : ''}">${state.panels.map((item,index) => `<button class="comic-panel ${item.id === activePanel?.id ? 'selected' : ''}" data-action="select-panel" data-id="${item.id}"><div class="panel-art">${item.image_url ? `<img src="${item.image_url}" alt="Illustration for panel ${index+1}">` : `<span>${escapeHtml(item.description || 'Panel illustration not added')}</span>`}<span class="panel-number">${String(index+1).padStart(2,'0')}</span></div><div class="panel-caption">${escapeHtml(item.caption || item.dialogue || `Panel ${index+1}`)}</div></button>`).join('')}</div>${activePanel ? `<form class="panel panel-editor" id="panel-form" data-id="${activePanel.id}"><label class="field"><span>Illustration prompt</span><textarea name="description">${escapeHtml(activePanel.description)}</textarea></label><label class="field"><span>Dialogue</span><textarea name="dialogue">${escapeHtml(activePanel.dialogue)}</textarea></label><label class="field"><span>Narration caption</span><textarea name="caption">${escapeHtml(activePanel.caption)}</textarea></label><label class="field"><span>Art style</span><input name="art_style" value="${escapeHtml(activePanel.art_style || state.world.art_style)}"></label><label class="field"><span>Mood</span><input name="mood" value="${escapeHtml(activePanel.mood)}"></label><label class="field"><span>Lighting</span><input name="lighting" value="${escapeHtml(activePanel.lighting)}"></label><label class="field"><span>Camera perspective</span><input name="camera" value="${escapeHtml(activePanel.camera)}"></label><label class="field"><span>Cast references</span><select name="character_refs" multiple size="3">${state.world.characters.map((character) => `<option value="${character.id}" ${(activePanel.character_refs || []).includes(character.id) ? 'selected' : ''}>${escapeHtml(character.name)} · ${escapeHtml(character.role || 'Character')}</option>`).join('')}</select></label><label class="field"><span>Attach panel image</span><input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label><div class="form-actions">${activePanel.image_url ? `<a class="secondary-button" href="${activePanel.image_url}" download>Download panel image</a>` : ''}<button type="button" class="secondary-button" disabled title="Connect a server-side image provider to enable generation">Regenerate panel</button><button type="button" class="secondary-button" data-action="move-panel" data-id="${activePanel.id}" data-direction="-1">Move left</button><button type="button" class="secondary-button" data-action="move-panel" data-id="${activePanel.id}" data-direction="1">Move right</button><button type="button" class="danger-button" data-action="delete-panel" data-id="${activePanel.id}">Delete panel</button><button class="primary-button" type="submit">Save panel</button></div></form>` : ''}` : `<div class="empty-state"><span class="empty-icon">C</span><h3>No panels in this scene yet</h3><p>Add panels to organize dialogue, captions, and visual direction. Image generation stays unavailable until a provider is configured.</p><button class="primary-button" data-action="add-panel">+ Add first panel</button></div>`}`
+  const activePanel = state.panels.find((item) => item.id === state.panelId) || state.panels[0] || null
+  const layout = state.panels[0]?.layout || 'Grid'
+  const scenes = state.world.chapters.flatMap((chapter) => chapter.scenes)
+  screen.innerHTML = `<div class="section-head"><div><span class="section-kicker">THE PANEL PRESS · ${escapeHtml(state.world.title.toUpperCase())}</span><h1>A scene, frame by frame.</h1><p>Panel notes, dialogue, and illustrations are saved with this scene. Regenerating one panel leaves the others alone.</p></div><div class="inline-actions"><button class="secondary-button" data-action="toggle-layout">${layout === 'Vertical Webtoon' ? 'Switch to grid' : 'Vertical webtoon'}</button><button class="secondary-button" data-action="generate-panels" ${scene ? '' : 'disabled'}>Generate panels</button><button class="primary-button" data-action="add-panel" ${scene ? '' : 'disabled'}>+ Add panel</button></div></div><div class="comic-toolbar"><label class="field"><span>Scene</span><select id="comic-scene-select">${scenes.map((item) => `<option value="${item.id}" ${item.id === scene?.id ? 'selected' : ''}>${escapeHtml(item.title)}</option>`).join('')}</select></label><span class="saved-indicator"><Check size="${13}"/> ${state.panels.length} saved panel${state.panels.length === 1 ? '' : 's'}</span></div>${state.panels.length ? `<div class="panel-grid ${layout === 'Vertical Webtoon' ? 'webtoon' : ''}">${state.panels.map((item, index) => `<button class="comic-panel ${item.id === activePanel?.id ? 'selected' : ''}" data-action="select-panel" data-id="${item.id}"><div class="panel-art">${item.image_url ? `<img src="${item.image_url}" alt="Illustration for panel ${index + 1}">` : `<span>${escapeHtml(item.description || 'Panel illustration not added')}</span>`}<span class="panel-number">${String(index + 1).padStart(2, '0')}</span></div><div class="panel-caption">${escapeHtml(item.caption || item.dialogue || `Panel ${index + 1}`)}</div></button>`).join('')}</div>${activePanel ? `<form class="panel panel-editor" id="panel-form" data-id="${activePanel.id}"><label class="field"><span>Illustration prompt</span><textarea name="description">${escapeHtml(activePanel.description || '')}</textarea></label><label class="field"><span>Dialogue</span><textarea name="dialogue">${escapeHtml(activePanel.dialogue || '')}</textarea></label><label class="field"><span>Narration caption</span><textarea name="caption">${escapeHtml(activePanel.caption || '')}</textarea></label><label class="field"><span>Art style</span><input name="art_style" value="${escapeHtml(activePanel.art_style || state.world.art_style)}"></label><label class="field"><span>Mood</span><input name="mood" value="${escapeHtml(activePanel.mood || '')}"></label><label class="field"><span>Lighting</span><input name="lighting" value="${escapeHtml(activePanel.lighting || '')}"></label><label class="field"><span>Camera perspective</span><input name="camera" value="${escapeHtml(activePanel.camera || '')}"></label><label class="field"><span>Cast references</span><select name="character_refs" multiple size="3">${state.world.characters.map((character) => `<option value="${character.id}" ${(activePanel.character_refs || []).includes(character.id) ? 'selected' : ''}>${escapeHtml(character.name)} · ${escapeHtml(character.role || 'Character')}</option>`).join('')}</select></label><label class="field"><span>Attach panel image</span><input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label><div class="form-actions">${activePanel.image_url ? `<a class="secondary-button" href="/api/panels/${activePanel.id}/image" download>Download panel image</a><button type="button" class="secondary-button" data-action="regenerate-panel" data-id="${activePanel.id}">Regenerate panel</button>` : `<button type="button" class="secondary-button" data-action="regenerate-panel" data-id="${activePanel.id}">Illustrate panel</button>`}<button type="button" class="secondary-button" data-action="move-panel" data-id="${activePanel.id}" data-direction="-1">Move left</button><button type="button" class="secondary-button" data-action="move-panel" data-id="${activePanel.id}" data-direction="1">Move right</button><button type="button" class="danger-button" data-action="delete-panel" data-id="${activePanel.id}">Delete panel</button><button class="primary-button" type="submit">Save panel</button></div></form>` : ''}` : `<div class="empty-state"><span class="empty-icon">C</span><h3>No panels in this scene yet</h3><p>Add a panel by hand, or generate a set from the scene's saved text and visual direction.</p><button class="primary-button" data-action="generate-panels">Generate panels</button><button class="secondary-button" data-action="add-panel">Add a blank panel</button></div>`}`
+}
+
+async function generatePanels() {
+  const scene = currentScene()
+  if (!scene) return notify('Add a scene before generating panels.', 'error')
+  const answer = window.prompt('How many panels should this scene have? (1–12)', '4')
+  if (answer === null) return
+  const count = Number(answer)
+  if (!Number.isInteger(count) || count < 1 || count > 12) return notify('Choose a number between 1 and 12.', 'error')
+  const started = Date.now()
+  try {
+    const panels = await api(`/api/scenes/${scene.id}/panels/generate`, { method: 'POST', body: JSON.stringify({ count, layout: state.panels[0]?.layout || 'Grid' }) })
+    state.panels = panels
+    state.panelId = panels[0]?.id || null
+    render()
+    notify(`${panels.length} local illustrations saved for this scene.`)
+    await track('comic', 'generate_panels', { world_id: state.world.id, scene_id: scene.id, count }, Date.now() - started)
+  } catch (error) { notify(error.message, 'error') }
+}
+
+async function regeneratePanel(panelId) {
+  const panel = state.panels.find((item) => item.id === panelId)
+  if (!panel) return
+  const started = Date.now()
+  try {
+    await api(`/api/panels/${panelId}/regenerate`, { method: 'POST', body: '{}' })
+    await loadPanels(panel.scene_id)
+    render()
+    notify('This panel was redrawn; the others were untouched.')
+    await track('comic', 'regenerate_panel', { world_id: state.world.id, panel_id: panelId }, Date.now() - started)
+  } catch (error) { notify(error.message, 'error') }
 }
 
 async function renderInsights() {
@@ -502,7 +607,7 @@ async function handleWorldForm(event) {
   if (!(form instanceof HTMLFormElement)) return
   const submit = form.querySelector('[type=submit]')
   submit.disabled = true
-  submit.textContent = 'Creating…'
+  submit.textContent = form.dataset.id ? 'Saving…' : 'Creating…'
   const data = Object.fromEntries(new FormData(form).entries())
   try {
     let cover = null
@@ -546,13 +651,16 @@ async function handleCharacterForm(event) {
     visual.accessories = String(data.visual_accessories || '').split(',').map((item) => item.trim()).filter(Boolean)
     const payload = { name: data.name, role: data.role, age: data.age ? Number(data.age) : null, appearance: data.appearance, visual }
     if (portrait) payload.portrait_upload_id = portrait.id
-    const created = await api('/api/worlds/' + state.world.id + '/characters', { method: 'POST', body: JSON.stringify(payload) })
+    const wasEditing = Boolean(form.dataset.id)
+    const saved = wasEditing
+      ? await api(`/api/characters/${form.dataset.id}`, { method: 'PATCH', body: JSON.stringify(payload) })
+      : await api('/api/worlds/' + state.world.id + '/characters', { method: 'POST', body: JSON.stringify(payload) })
     drawerRoot.innerHTML = ''
     setWorkspaceInert(false)
-    state.characterId = created.id
+    state.characterId = saved.id
     await refreshWorld(state.world.id)
-    notify(`${created.name} was added to the cast.`)
-    await track('characters','create',{ world_id: state.world.id })
+    notify(wasEditing ? `${saved.name} was updated.` : `${saved.name} was added to the cast.`)
+    await track('characters', wasEditing ? 'edit' : 'create', { world_id: state.world.id, character_id: saved.id })
   } catch (error) {
     const target = document.getElementById('character-form-error')
     if (target) { target.textContent = error.message; target.classList.remove('hidden') }
@@ -694,7 +802,7 @@ async function actionClick(button) {
     try { await api(`/api/relationships/${id}`,{method:'DELETE'}); await refreshWorld(state.world.id); notify('Relationship removed.') } catch(error){notify(error.message,'error')}
     return
   }
-  if (action === 'suggest-character') { return requestAi('character-development') }
+  if (action === 'suggest-character') { state.view = 'muse'; state.selectedExcerpt = ''; state.museTool = 'Character help'; render(); return requestAi('Character help', '') }
   if (action === 'toggle-chapter') { state.collapsedChapters.has(id) ? state.collapsedChapters.delete(id) : state.collapsedChapters.add(id); return render() }
   if (action === 'add-chapter') {
     const title=window.prompt('Chapter title','New chapter')
@@ -770,6 +878,12 @@ async function actionClick(button) {
   if (action === 'add-scene-note') { document.getElementById('scene-notes')?.focus();return }
   if (action === 'muse-tool') { state.museTool=button.dataset.tool;return render() }
   if (action === 'request-ai') return requestAi(state.museTool)
+  if (action === 'select-ai-option') { state.ai.index = Number(button.dataset.index); return renderMuse() }
+  if (action === 'accept-ai') return decideAi('accepted')
+  if (action === 'edit-ai') return decideAi('edited')
+  if (action === 'reject-ai') return decideAi('rejected')
+  if (action === 'regenerate-ai') return regenerateAi()
+  if (action === 'regenerate-panel') return regeneratePanel(id)
   if (action === 'select-panel') { state.panelId=id;return render() }
   if (action === 'add-panel') {
     const scene=currentScene()
@@ -795,7 +909,7 @@ async function actionClick(button) {
     try{await Promise.all(state.panels.map((panel)=>api(`/api/panels/${panel.id}`,{method:'PATCH',body:JSON.stringify({layout})})));state.panels=state.panels.map((panel)=>({...panel,layout}));render()}catch(error){notify(error.message,'error')}
     return
   }
-  if (action === 'generate-panels') return notify('Image generation is not configured. No placeholder image was created.', 'error')
+  if (action === 'generate-panels') return generatePanels()
   if (action === 'jump-scene') { state.sceneId=id;state.view='manuscript';return render() }
   if (action === 'save-settings') return handleSettingsSave()
   if (action === 'delete-workspace') {
@@ -804,17 +918,6 @@ async function actionClick(button) {
     return
   }
   if (action === 'close-menu') { document.querySelectorAll('.world-card.menu-open').forEach((card)=>card.classList.remove('menu-open'));return }
-}
-
-async function requestAi(feature) {
-  track('ai', 'request', { feature })
-  try {
-    await api('/api/ai/suggestions',{method:'POST',body:JSON.stringify({feature,world_id:state.world?.id,scene_id:state.sceneId,selection:state.selectedExcerpt})})
-  } catch(error) {
-    const suggestion=document.getElementById('muse-suggestion')
-    if(suggestion)suggestion.textContent=error.message
-    notify(error.message,'error')
-  }
 }
 
 async function handleUploadChange(input) {
@@ -941,7 +1044,12 @@ screen.addEventListener('change', async (event) => {
   }
 })
 
-modalRoot.addEventListener('submit', handleWorldForm)
+modalRoot.addEventListener('submit', (event) => {
+  const form = event.target
+  if (!(form instanceof HTMLFormElement)) return
+  if (form.id === 'world-form') return handleWorldForm(event)
+  if (form.id === 'relationship-form') return handleRelationshipForm(event)
+})
 modalRoot.addEventListener('click', (event) => {
   if(event.target.matches('[data-close-backdrop]') || event.target.closest('[data-action="close-modal"]')) {
     modalRoot.innerHTML=''
@@ -989,6 +1097,10 @@ document.getElementById('mobile-menu').addEventListener('click', (event) => {
   event.currentTarget.setAttribute('aria-expanded',String(open))
 })
 document.getElementById('profile-menu').addEventListener('click', () => navigate('settings'))
+
+document.addEventListener('click', (event) => {
+  if (!event.target.closest('.world-card')) document.querySelectorAll('.world-card.menu-open').forEach((card) => card.classList.remove('menu-open'))
+})
 
 document.addEventListener('keydown', (event) => {
   if(event.key==='Escape'){modalRoot.innerHTML='';drawerRoot.innerHTML='';setWorkspaceInert(false);document.getElementById('sidebar').classList.remove('open')}

@@ -1,7 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   typescript: {
-    ignoreBuildErrors: true,
+    ignoreBuildErrors: false,
   },
   images: {
     unoptimized: true,
@@ -14,7 +14,7 @@ const nextConfig = {
       },
       {
         source: '/uploads/:path*',
-        destination: 'http://127.0.0.1:5000/uploads/:path*',
+        destination: 'http://127.0.0.1:5000/api/uploads/:path*',
       },
       {
         source: '/assets/:path*',

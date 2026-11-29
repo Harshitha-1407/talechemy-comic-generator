@@ -147,6 +147,23 @@ CREATE TABLE IF NOT EXISTS panels (
     FOREIGN KEY (image_upload_id, project_id) REFERENCES uploads(id, project_id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS ai_suggestions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    world_id TEXT NOT NULL,
+    scene_id TEXT,
+    feature TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'local',
+    original_excerpt TEXT NOT NULL DEFAULT '',
+    options_json TEXT NOT NULL DEFAULT '[]',
+    decision TEXT NOT NULL DEFAULT 'pending' CHECK (decision IN ('pending', 'accepted', 'edited', 'rejected')),
+    chosen_text TEXT NOT NULL DEFAULT '',
+    regenerate_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    FOREIGN KEY (world_id, project_id) REFERENCES worlds(id, project_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS study_events (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

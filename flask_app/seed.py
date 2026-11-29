@@ -17,9 +17,39 @@ def seed():
         else:
             project_id = project["id"]
 
+        assets = Path(__file__).resolve().parent.parent / "public" / "worlds"
+        covers = {
+            "The Whispering Woods": "whispering-woods.png",
+            "An Atlas of Elsewhere": "atlas-of-elsewhere.png",
+            "Tidebound": "tidebound.png",
+        }
+
+        def cover_for(db, title):
+            filename = covers.get(title)
+            if not filename:
+                return None
+            source = assets / filename
+            if not source.exists():
+                return None
+            data = source.read_bytes()
+            upload_id = new_id()
+            folder = Path(app.config["UPLOAD_FOLDER"]) / project_id
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{upload_id}.png").write_bytes(data)
+            db.execute("INSERT INTO uploads (id, project_id, stored_name, original_name, content_type, byte_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (upload_id, project_id, f"{upload_id}.png", filename, "image/png", len(data), now()))
+            return upload_id
+
         count = db.execute("SELECT COUNT(*) as c FROM worlds WHERE project_id = ?", (project_id,)).fetchone()["c"]
         if count > 0:
-            print(f"Database already has {count} worlds.")
+            backfilled = 0
+            for title, filename in covers.items():
+                world = db.execute("SELECT id, cover_upload_id FROM worlds WHERE project_id = ? AND title = ?", (project_id, title)).fetchone()
+                if world and not world["cover_upload_id"]:
+                    upload_id = cover_for(db, title)
+                    if upload_id:
+                        db.execute("UPDATE worlds SET cover_upload_id = ? WHERE id = ? AND project_id = ?", (upload_id, world["id"], project_id))
+                        backfilled += 1
+            print(f"Database already has {count} worlds. Backfilled {backfilled} covers.")
             return
 
         ts = now()
@@ -30,6 +60,7 @@ def seed():
                    (w1_id, project_id, "The Whispering Woods", "Folk fantasy", "Lyrical", "Watercolor storybook",
                     "A cartographer follows a map that redraws itself whenever the forest sleeps.",
                     "What if the trees remembered every promise made beneath their boughs?", "Draft", ts, ts))
+        db.execute("UPDATE worlds SET cover_upload_id = ? WHERE id = ? AND project_id = ?", (cover_for(db, "The Whispering Woods"), w1_id, project_id))
 
         # Chapters & Scenes for World 1
         ch1_id = new_id()
@@ -112,6 +143,7 @@ def seed():
                    (w2_id, project_id, "An Atlas of Elsewhere", "Magical realism", "Poetic", "Watercolor storybook",
                     "Every constellation is a place someone, somewhere, has forgotten.",
                     "A star fell onto a rooftop and whispered a name.", "Draft", ts, ts))
+        db.execute("UPDATE worlds SET cover_upload_id = ? WHERE id = ? AND project_id = ?", (cover_for(db, "An Atlas of Elsewhere"), w2_id, project_id))
 
         # 3. Tidebound
         w3_id = new_id()
@@ -120,6 +152,7 @@ def seed():
                    (w3_id, project_id, "Tidebound", "Coastal mystery", "Atmospheric", "Ink & wash",
                     "A lighthouse keeper receives letters from a ship lost at sea a century ago.",
                     "The tides carry messages that salt cannot destroy.", "Completed", ts, ts))
+        db.execute("UPDATE worlds SET cover_upload_id = ? WHERE id = ? AND project_id = ?", (cover_for(db, "Tidebound"), w3_id, project_id))
 
         print("Seeded database with initial worlds, chapters, characters, bonds, and panels!")
 

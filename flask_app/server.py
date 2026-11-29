@@ -19,6 +19,8 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
 from database import connect, init_database
+from ai import TOOLS as AI_TOOLS, generate as generate_suggestions
+from illustration import description_from_scene as scene_panel_description, render_panel as render_panel_image
 
 ROOT = Path(__file__).resolve().parent
 INSTANCE = ROOT / "instance"
@@ -94,12 +96,12 @@ def json_body() -> dict[str, Any]:
     return body
 
 
-def clean_text(value: Any, field: str, maximum: int = MAX_TEXT, required: bool = False) -> str:
+def clean_text(value: Any, field: str, maximum: int = MAX_TEXT, required: bool = False, strip: bool = True) -> str:
     if value is None:
         value = ""
     if not isinstance(value, str):
         abort(400, description=f"{field} must be text.")
-    value = value.strip()
+    value = value.strip() if strip else value
     if required and not value:
         abort(400, description=f"{field} is required.")
     if len(value) > maximum:
@@ -131,6 +133,25 @@ def upload_url(upload_id: str | None) -> str | None:
     return url_for("serve_upload", upload_id=upload_id) if upload_id else None
 
 
+def store_generated_image(data: bytes, label: str) -> tuple[str, str]:
+    """Persist a locally rendered illustration through the normal upload path."""
+    if not data or len(data) > 5 * 1024 * 1024:
+        abort(500, description="The generated image could not be saved.")
+    project_id = current_project_id()
+    upload_id = new_id()
+    stored_name = f"{upload_id}.png"
+    folder = Path(app.config["UPLOAD_FOLDER"]) / project_id
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        (folder / stored_name).write_bytes(data)
+        with connect(app.config["DATABASE"]) as db:
+            db.execute("INSERT INTO uploads (id, project_id, stored_name, original_name, content_type, byte_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (upload_id, project_id, stored_name, f"{label}.png"[:200], "image/png", len(data), now()))
+    except Exception:
+        (folder / stored_name).unlink(missing_ok=True)
+        raise
+    return upload_id, upload_url(upload_id)
+
+
 def serialize_character(row: sqlite3.Row) -> dict[str, Any]:
     result = dict(row)
     result["visual"] = parse_json(result.pop("visual_json", "{}"), {})
@@ -157,6 +178,13 @@ def world_summary(db: sqlite3.Connection, project_id: str, world: sqlite3.Row) -
         (world["id"], project_id, world["id"], project_id, world["id"], project_id, world["id"], project_id),
     ).fetchone()
     result.update(dict(counts))
+    started = db.execute(
+        """SELECT COUNT(DISTINCT c.id) FROM chapters c WHERE c.world_id = ? AND c.project_id = ?
+           AND EXISTS (SELECT 1 FROM scenes s WHERE s.chapter_id = c.id AND s.project_id = c.project_id AND LENGTH(TRIM(s.content)) > 0)""",
+        (world["id"], project_id),
+    ).fetchone()[0]
+    total_chapters = int(counts["chapter_count"] or 0)
+    result["progress"] = 100 if world["status"] == "Completed" else round(started / total_chapters * 100) if total_chapters else 0
     result["cover_url"] = upload_url(result.pop("cover_upload_id", None))
     current_scene_id = world["last_scene_id"]
     if not current_scene_id:
@@ -529,7 +557,7 @@ def update_scene(scene_id: str):
         return jsonify(dict(scene))
     updates: dict[str, Any] = {}
     for field in allowed:
-        updates[field] = clean_text(body[field], field.title(), 160 if field == "title" else MAX_TEXT, required=field == "title")
+        updates[field] = clean_text(body[field], field.title(), 160 if field == "title" else MAX_TEXT, required=field == "title", strip=field != "content")
     if not any(updates[field] != scene[field] for field in updates):
         return jsonify(dict(scene))
     timestamp = now()
@@ -749,15 +777,20 @@ def scene_panels(scene_id: str):
         with connect(app.config["DATABASE"]) as db:
             rows = db.execute("SELECT * FROM panels WHERE scene_id = ? AND project_id = ? ORDER BY position", (scene_id, project_id)).fetchall()
         return jsonify([serialize_panel(row) for row in rows])
-    body = json_body()
+    return jsonify(_insert_panel(scene_id, json_body())), 201
+
+
+def _insert_panel(scene_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    scene = require_scene(scene_id)
+    project_id = current_project_id()
     panel_id = new_id()
     timestamp = now()
     with connect(app.config["DATABASE"]) as db:
         position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM panels WHERE scene_id = ? AND project_id = ?", (scene_id, project_id)).fetchone()[0]
-        db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, art_style, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (panel_id, project_id, scene["world_id"], scene_id, position, clean_text(body.get("description"), "Panel description", 2000), clean_text(body.get("art_style"), "Art style", 100), timestamp, timestamp))
+        db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, dialogue, caption, art_style, mood, lighting, camera, character_refs_json, layout, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (panel_id, project_id, scene["world_id"], scene_id, position, clean_text(body.get("description"), "Panel description", 2000), clean_text(body.get("dialogue"), "Dialogue", 2000), clean_text(body.get("caption"), "Caption", 2000), clean_text(body.get("art_style"), "Art style", 100), clean_text(body.get("mood"), "Mood", 100), clean_text(body.get("lighting"), "Lighting", 100), clean_text(body.get("camera"), "Camera", 100), json.dumps(body.get("character_refs", []) if isinstance(body.get("character_refs", []), list) else []), clean_text(body.get("layout", "Grid"), "Layout", 40) or "Grid", timestamp, timestamp))
         update_world_timestamp(db, scene["world_id"], project_id, timestamp)
         row = db.execute("SELECT * FROM panels WHERE id = ? AND project_id = ?", (panel_id, project_id)).fetchone()
-    return jsonify(serialize_panel(row)), 201
+    return serialize_panel(row)
 
 
 @app.patch("/api/panels/<panel_id>")
@@ -889,6 +922,19 @@ def serve_upload(upload_id: str):
     return send_from_directory(folder, upload["stored_name"], mimetype=upload["content_type"], conditional=True, max_age=3600)
 
 
+@app.get("/api/panels/<panel_id>/image")
+def download_panel_image(panel_id: str):
+    panel = scoped_row("panels", panel_id)
+    if not panel["image_upload_id"]:
+        abort(404, description="This panel has no saved illustration yet. Generate or upload one first.")
+    with connect(app.config["DATABASE"]) as db:
+        upload = db.execute("SELECT * FROM uploads WHERE id = ? AND project_id = ?", (panel["image_upload_id"], current_project_id())).fetchone()
+    if upload is None:
+        abort(404, description="Panel illustration not found in this workspace.")
+    folder = Path(app.config["UPLOAD_FOLDER"]) / current_project_id()
+    return send_from_directory(folder, upload["stored_name"], mimetype=upload["content_type"], as_attachment=True, download_name=f"talechemy-panel-{panel['position'] + 1}.png")
+
+
 @app.get("/api/worlds/<world_id>/insights")
 def world_insights(world_id: str):
     require_world(world_id)
@@ -930,7 +976,7 @@ def world_insights(world_id: str):
     return jsonify({"insights": insights, "summary": {"word_count": total_words, "scene_count": scene_count, "character_count": len(characters), "relationship_count": relationships}})
 
 
-@app.route("/api/settings", methods=["GET", "PUT"])
+@app.route("/api/settings", methods=["GET", "PUT", "PATCH"])
 def settings():
     project_id = current_project_id()
     if request.method == "GET":
@@ -1042,9 +1088,238 @@ def export_study_csv():
     return response
 
 
+@app.get("/api/scenes/<scene_id>")
+def read_scene(scene_id: str):
+    return jsonify(dict(require_scene(scene_id)))
+
+
+def _move_by_direction(table: str, row_id: str, direction: int, parent_column: str, parent_id: str) -> dict[str, Any]:
+    row = scoped_row(table, row_id)
+    if direction not in (-1, 1):
+        abort(400, description="Direction must be -1 or 1.")
+    project_id = current_project_id()
+    timestamp = now()
+    allowed = {"chapters": "world_id", "scenes": "chapter_id", "panels": "scene_id"}
+    if allowed.get(table) != parent_column:
+        abort(500)
+    with connect(app.config["DATABASE"]) as db:
+        ids = [item["id"] for item in db.execute(f"SELECT id FROM {table} WHERE {parent_column} = ? AND project_id = ? ORDER BY position, created_at", (parent_id, project_id)).fetchall()]
+        if row_id not in ids:
+            abort(404, description="Item not found in this list.")
+        index = ids.index(row_id)
+        target = index + direction
+        if target < 0 or target >= len(ids):
+            return {"moved": False, "order": ids}
+        ids[index], ids[target] = ids[target], ids[index]
+        for position, item_id in enumerate(ids):
+            db.execute(f"UPDATE {table} SET position = ? WHERE id = ? AND project_id = ?", (position, item_id, project_id))
+        world_id = row["world_id"] if table == "chapters" else db.execute(f"SELECT world_id FROM {table} WHERE id = ? AND project_id = ?", (row_id, project_id)).fetchone()["world_id"]
+        update_world_timestamp(db, world_id, project_id, timestamp)
+    return {"moved": True, "order": ids}
+
+
+@app.post("/api/chapters/<chapter_id>/reorder")
+def reorder_chapter_by_direction(chapter_id: str):
+    chapter = scoped_row("chapters", chapter_id)
+    direction = json_body().get("direction")
+    if not isinstance(direction, int) or isinstance(direction, bool):
+        abort(400, description="Direction must be -1 or 1.")
+    return jsonify(_move_by_direction("chapters", chapter_id, direction, "world_id", chapter["world_id"]))
+
+
+@app.post("/api/scenes/<scene_id>/reorder")
+def reorder_scene_by_direction(scene_id: str):
+    scene = scoped_row("scenes", scene_id)
+    direction = json_body().get("direction")
+    if not isinstance(direction, int) or isinstance(direction, bool):
+        abort(400, description="Direction must be -1 or 1.")
+    return jsonify(_move_by_direction("scenes", scene_id, direction, "chapter_id", scene["chapter_id"]))
+
+
+@app.post("/api/panels/<panel_id>/reorder")
+def reorder_panel_by_direction(panel_id: str):
+    panel = scoped_row("panels", panel_id)
+    direction = json_body().get("direction")
+    if not isinstance(direction, int) or isinstance(direction, bool):
+        abort(400, description="Direction must be -1 or 1.")
+    return jsonify(_move_by_direction("panels", panel_id, direction, "scene_id", panel["scene_id"]))
+
+
+@app.get("/api/panels")
+def list_panels():
+    scene_id = request.args.get("scene_id")
+    if not scene_id:
+        abort(400, description="scene_id is required.")
+    require_scene(scene_id)
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute("SELECT * FROM panels WHERE scene_id = ? AND project_id = ? ORDER BY position", (scene_id, current_project_id())).fetchall()
+    return jsonify([serialize_panel(row) for row in rows])
+
+
+@app.post("/api/panels")
+def create_panel_alias():
+    body = json_body()
+    scene_id = clean_text(body.get("scene_id"), "Scene", 40, required=True)
+    return jsonify(_insert_panel(scene_id, body)), 201
+
+
+def _ai_suggestion_row(suggestion_id: str) -> sqlite3.Row:
+    with connect(app.config["DATABASE"]) as db:
+        row = db.execute("SELECT * FROM ai_suggestions WHERE id = ? AND project_id = ?", (suggestion_id, current_project_id())).fetchone()
+    if row is None:
+        abort(404, description="Suggestion not found in this workspace.")
+    return row
+
+
+def _ai_context(world_id: str, scene_id: str | None) -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
+    world = get_world_detail(world_id)
+    with connect(app.config["DATABASE"]) as db:
+        scene_row = db.execute("SELECT * FROM scenes WHERE id = ? AND world_id = ? AND project_id = ?", (scene_id, world_id, current_project_id())).fetchone() if scene_id else None
+        chapter_scenes = [dict(item) for item in db.execute("SELECT id, title, content, word_count FROM scenes WHERE chapter_id = ? AND project_id = ? ORDER BY position", (scene_row["chapter_id"], current_project_id())).fetchall()] if scene_row else []
+    return world, dict(scene_row) if scene_row else None, chapter_scenes
+
+
+def _serialize_ai_suggestion(row: sqlite3.Row) -> dict[str, Any]:
+    result = dict(row)
+    options = parse_json(result.pop("options_json", "[]"), [])
+    result["options"] = [{"index": index, "text": text} for index, text in enumerate(options)]
+    return result
+
+
 @app.post("/api/ai/suggestions")
-def unavailable_ai_suggestions():
-    return jsonify({"error": "AI suggestion generation is not enabled in this build. Your original manuscript remains unchanged."}), 503
+def create_ai_suggestions():
+    body = json_body()
+    feature = clean_text(body.get("feature"), "Feature", 80, required=True)
+    if feature not in AI_TOOLS:
+        abort(400, description="Choose a supported Muse tool.")
+    world_id = clean_text(body.get("world_id"), "World", 40, required=True)
+    world, scene, chapter_scenes = _ai_context(world_id, body.get("scene_id") or world.get("last_scene_id"))
+    selection = clean_text(body.get("selection"), "Selection", 5000)
+    variant = body.get("variant", 0)
+    if not isinstance(variant, int) or isinstance(variant, bool) or variant < 0 or variant > 99:
+        abort(400, description="Variant must be a small non-negative number.")
+    options = generate_suggestions(feature, world, scene, world["characters"], world["relationships"], selection, variant, 3, chapter_scenes)
+    suggestion_id = new_id()
+    excerpt = selection or ((scene or {}).get("content") or "")[:240]
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO ai_suggestions (id, project_id, world_id, scene_id, feature, source, original_excerpt, options_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (suggestion_id, current_project_id(), world_id, scene["id"] if scene else None, feature, "local", excerpt, json.dumps(options, ensure_ascii=False), now()))
+    create_study_event_internal("ai", "request", {"feature": feature, "world_id": world_id, "scene_id": scene["id"] if scene else None, "source": "local"}, int(body.get("duration_ms", 0) or 0))
+    return jsonify({"id": suggestion_id, "feature": feature, "source": "local", "source_label": "Offline Muse · ideas grounded in your saved world", "options": [{"index": index, "text": text} for index, text in enumerate(options)], "original_excerpt": excerpt}), 201
+
+
+def create_study_event_internal(feature: str, action: str, payload: dict[str, Any], duration_ms: int = 0) -> str:
+    if not isinstance(payload, dict) or len(json.dumps(payload, ensure_ascii=False)) > 4000:
+        abort(400, description="Event payload must be a small JSON object.")
+    if not isinstance(duration_ms, int) or isinstance(duration_ms, bool) or duration_ms < 0 or duration_ms > 86_400_000:
+        abort(400, description="Duration must be a non-negative number of milliseconds.")
+    event_id = new_id()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO study_events (id, project_id, world_id, feature, action, payload_json, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (event_id, current_project_id(), payload.get("world_id"), feature, action, json.dumps(payload, ensure_ascii=False), duration_ms, now()))
+    return event_id
+
+
+@app.post("/api/ai/suggestions/<suggestion_id>/decision")
+def decide_ai_suggestion(suggestion_id: str):
+    row = _ai_suggestion_row(suggestion_id)
+    if row["decision"] != "pending":
+        abort(409, description="This suggestion has already been decided.")
+    body = json_body()
+    decision = clean_text(body.get("decision"), "Decision", 30, required=True)
+    if decision not in {"accepted", "edited", "rejected"}:
+        abort(400, description="Decision must be accepted, edited, or rejected.")
+    chosen = clean_text(body.get("text"), "Chosen text", MAX_TEXT)
+    if decision in {"accepted", "edited"} and not chosen:
+        abort(400, description="Accepting a suggestion requires its text.")
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("UPDATE ai_suggestions SET decision = ?, chosen_text = ?, decided_at = ? WHERE id = ? AND project_id = ?", (decision, chosen if decision != "rejected" else "", now(), suggestion_id, current_project_id()))
+        updated = db.execute("SELECT * FROM ai_suggestions WHERE id = ? AND project_id = ?", (suggestion_id, current_project_id())).fetchone()
+    create_study_event_internal("ai", decision, {"feature": row["feature"], "suggestion_id": suggestion_id, "world_id": row["world_id"], "scene_id": row["scene_id"]}, int(body.get("duration_ms", 0) or 0))
+    return jsonify(_serialize_ai_suggestion(updated))
+
+
+@app.post("/api/ai/suggestions/<suggestion_id>/regenerate")
+def regenerate_ai_suggestion(suggestion_id: str):
+    row = _ai_suggestion_row(suggestion_id)
+    if row["decision"] != "pending":
+        abort(409, description="A decided suggestion cannot be regenerated.")
+    variant = int(row["regenerate_count"]) + 1
+    world, scene, chapter_scenes = _ai_context(row["world_id"], row["scene_id"])
+    options = generate_suggestions(row["feature"], world, scene, world["characters"], world["relationships"], row["original_excerpt"], variant, 3, chapter_scenes)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("UPDATE ai_suggestions SET options_json = ?, regenerate_count = ? WHERE id = ? AND project_id = ?", (json.dumps(options, ensure_ascii=False), variant, suggestion_id, current_project_id()))
+        updated = db.execute("SELECT * FROM ai_suggestions WHERE id = ? AND project_id = ?", (suggestion_id, current_project_id())).fetchone()
+    create_study_event_internal("ai", "regenerate", {"feature": row["feature"], "suggestion_id": suggestion_id, "world_id": row["world_id"]})
+    return jsonify(_serialize_ai_suggestion(updated))
+
+
+@app.get("/api/ai/suggestions")
+def list_ai_suggestions():
+    world_id = request.args.get("world_id")
+    project_id = current_project_id()
+    query = "SELECT * FROM ai_suggestions WHERE project_id = ?"
+    params: list[Any] = [project_id]
+    if world_id:
+        query += " AND world_id = ?"
+        params.append(world_id)
+    query += " ORDER BY created_at DESC LIMIT 100"
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute(query, params).fetchall()
+    return jsonify([_serialize_ai_suggestion(row) for row in rows])
+
+
+@app.post("/api/panels/<panel_id>/regenerate")
+def regenerate_panel(panel_id: str):
+    panel = scoped_row("panels", panel_id)
+    body = json_body()
+    variant = body.get("variant", int(panel["updated_at"].encode("utf-8").hex()[:8], 16) % 97 + 1)
+    if not isinstance(variant, int) or isinstance(variant, bool):
+        abort(400, description="Variant must be a number.")
+    refs = parse_json(panel["character_refs_json"], [])
+    try:
+        data = render_panel_image(panel["description"], panel["art_style"], panel["mood"], panel["lighting"], panel["camera"], len(refs), variant, panel["layout"] == "Vertical Webtoon")
+    except Exception:
+        logger.exception("Panel illustration failed")
+        abort(500, description="The panel illustration could not be rendered.")
+    upload_id, url = store_generated_image(data, f"panel-{panel_id}")
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("UPDATE panels SET image_upload_id = ?, updated_at = ? WHERE id = ? AND project_id = ?", (upload_id, now(), panel_id, current_project_id()))
+        update_world_timestamp(db, panel["world_id"], current_project_id())
+        row = db.execute("SELECT * FROM panels WHERE id = ? AND project_id = ?", (panel_id, current_project_id())).fetchone()
+    create_study_event_internal("comic", "regenerate_panel", {"panel_id": panel_id, "world_id": panel["world_id"], "scene_id": panel["scene_id"]})
+    result = serialize_panel(row)
+    result["url"] = url
+    return jsonify(result)
+
+
+@app.post("/api/scenes/<scene_id>/panels/generate")
+def generate_scene_panels(scene_id: str):
+    scene = require_scene(scene_id)
+    body = json_body()
+    count = body.get("count", 4)
+    if not isinstance(count, int) or isinstance(count, bool) or count < 1 or count > 12:
+        abort(400, description="Panel count must be between 1 and 12.")
+    layout = clean_text(body.get("layout", "Grid"), "Layout", 40) or "Grid"
+    if layout not in {"Grid", "Vertical Webtoon"}:
+        abort(400, description="Layout must be Grid or Vertical Webtoon.")
+    existing = _insert_panel(scene_id, {"description": "", "layout": layout})
+    created = [existing["id"]]
+    for index in range(1, count):
+        created.append(_insert_panel(scene_id, {"description": scene_panel_description(scene["content"], index, count), "layout": layout})["id"])
+    for index, panel_id in enumerate(created):
+        with connect(app.config["DATABASE"]) as db:
+            panel = db.execute("SELECT * FROM panels WHERE id = ? AND project_id = ?", (panel_id, current_project_id())).fetchone()
+        try:
+            data = render_panel_image(panel["description"], panel["art_style"] or scene_panel_description(scene["content"], 0, count), panel["mood"], panel["lighting"], panel["camera"], 0, index, layout == "Vertical Webtoon")
+        except Exception:
+            logger.exception("Scene panel illustration failed")
+            continue
+        upload_id, _ = store_generated_image(data, f"panel-{panel_id}")
+        with connect(app.config["DATABASE"]) as db:
+            db.execute("UPDATE panels SET image_upload_id = ? WHERE id = ? AND project_id = ?", (upload_id, panel_id, current_project_id()))
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute("SELECT * FROM panels WHERE scene_id = ? AND project_id = ? ORDER BY position", (scene_id, current_project_id())).fetchall()
+    create_study_event_internal("comic", "generate_panels", {"scene_id": scene_id, "world_id": scene["world_id"], "count": count})
+    return jsonify([serialize_panel(row) for row in rows]), 201
 
 
 @app.get("/api/worlds/<world_id>/export/story")
@@ -1176,6 +1451,34 @@ def delete_workspace_data():
         shutil.rmtree(project_uploads, ignore_errors=True)
     session.pop("project_id", None)
     return jsonify({"deleted": True})
+
+
+@app.post("/api/chapters")
+def create_chapter_alias():
+    body = json_body()
+    world_id = clean_text(body.get("world_id"), "World", 40, required=True)
+    return create_chapter(world_id)
+
+
+@app.post("/api/scenes")
+def create_scene_alias():
+    body = json_body()
+    chapter_id = clean_text(body.get("chapter_id"), "Chapter", 40, required=True)
+    return create_scene(chapter_id)
+
+
+@app.post("/api/characters")
+def create_character_alias():
+    body = json_body()
+    world_id = clean_text(body.get("world_id"), "World", 40, required=True)
+    return world_characters(world_id)
+
+
+@app.post("/api/relationships")
+def create_relationship_alias():
+    body = json_body()
+    world_id = clean_text(body.get("world_id"), "World", 40, required=True)
+    return world_relationships(world_id)
 
 
 @app.errorhandler(413)

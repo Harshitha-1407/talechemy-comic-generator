@@ -14,6 +14,7 @@ export interface World {
   chapter_count: number
   character_count: number
   panel_count: number
+  progress?: number
   last_edited?: string
   last_scene_id?: string
   last_chapter_number?: number
@@ -98,6 +99,7 @@ export interface Panel {
   lighting?: string
   camera?: string
   layout?: string
+  image_upload_id?: string
   image_url?: string
   character_refs?: string[]
 }
@@ -172,7 +174,26 @@ export const api = {
   reorderPanel: (id: string, direction: number) => fetchApi<{ ok: boolean }>(`/api/panels/${id}/reorder`, { method: 'POST', body: JSON.stringify({ direction }) }),
 
   getInsights: (worldId: string) => fetchApi<{ insights: any[]; summary: Record<string, number> }>(`/api/worlds/${worldId}/insights`),
+  getSettings: () => fetchApi<Record<string, any>>('/api/settings'),
   updateSettings: (settings: Record<string, any>) => fetchApi<any>('/api/settings', { method: 'PATCH', body: JSON.stringify(settings) }),
+
+  requestSuggestion: (data: { feature: string; world_id: string; scene_id?: string; selection?: string; duration_ms?: number }) =>
+    fetchApi<any>('/api/ai/suggestions', { method: 'POST', body: JSON.stringify(data) }),
+  decideSuggestion: (id: string, decision: 'accepted' | 'edited' | 'rejected', text: string) =>
+    fetchApi<any>(`/api/ai/suggestions/${id}/decision`, { method: 'POST', body: JSON.stringify({ decision, text }) }),
+  regenerateSuggestion: (id: string) => fetchApi<any>(`/api/ai/suggestions/${id}/regenerate`, { method: 'POST', body: '{}' }),
+
+  generatePanels: (sceneId: string, count: number, layout = 'Grid') =>
+    fetchApi<Panel[]>(`/api/scenes/${sceneId}/panels/generate`, { method: 'POST', body: JSON.stringify({ count, layout }) }),
+  regeneratePanel: (panelId: string) => fetchApi<Panel>(`/api/panels/${panelId}/regenerate`, { method: 'POST', body: '{}' }),
+
+  getStudyMetrics: () => fetchApi<any>('/api/study/metrics'),
+  getStudyActivity: () => fetchApi<Array<{ date: string; saves: number }>>('/api/study/activity'),
+  getStudyRatings: () => fetchApi<any[]>('/api/study/ratings'),
+  saveRating: (rating: { satisfaction: number; creative_control: number; ai_helpfulness: number; feedback: string }) =>
+    fetchApi<any>('/api/study/ratings', { method: 'POST', body: JSON.stringify(rating) }),
+  track: (feature: string, action: string, payload: Record<string, any> = {}, duration_ms = 0, world_id?: string) =>
+    fetchApi<any>('/api/study/events', { method: 'POST', body: JSON.stringify({ feature, action, payload, duration_ms, world_id }) }),
   uploadFile: async (file: File) => {
     const formData = new FormData()
     formData.append('file', file)
