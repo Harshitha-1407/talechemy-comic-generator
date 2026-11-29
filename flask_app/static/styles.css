@@ -118,7 +118,7 @@ body{font-size:15px;line-height:1.6}button,input,textarea,select{font-size:15px;
 
 /* Brand logo: keeps the inline mark until the uploaded asset loads. */
 .brand-logo{position:relative;display:grid;place-items:center;width:148px;max-width:100%;height:42px;padding:3px;border-radius:12px;overflow:hidden;background:rgba(255,254,248,.72);border:1px solid rgba(61,59,80,.08);box-shadow:inset 0 1px 0 rgba(255,255,255,.65)}
-.brand-logo-image{display:none;width:100%;height:100%;object-fit:contain;object-position:center;mix-blend-mode:multiply}
+.brand-logo-image{position:absolute;top:3px;left:3px;display:none;width:calc(100% - 6px);height:calc(100% - 6px);object-fit:contain;object-position:center;mix-blend-mode:multiply}
 .brand-logo.is-loaded .brand-logo-image{display:block}
 .brand-logo.is-loaded .brand-logo-fallback{display:none}
 .brand-logo.is-loaded+.brand-wordmark{display:none}
