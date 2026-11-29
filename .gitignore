@@ -31,3 +31,7 @@ __pycache__/
 *.py[cod]
 .venv/
 flask_app/instance/
+
+# Locally generated drafts (directories are kept with .gitkeep files)
+/flask_app/static/images/characters/*.png
+/generated/comics/*.png

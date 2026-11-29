@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import csv
 import io
 import json
@@ -9,6 +11,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,11 +21,17 @@ from flask import Flask, abort, jsonify, make_response, render_template, request
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
-from database import connect, init_database
-from ai import TOOLS as AI_TOOLS, generate as generate_suggestions
-from illustration import render_panel as render_panel_image
-
 ROOT = Path(__file__).resolve().parent
+REPO_ROOT = ROOT.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from services.image_service import get_image_provider, save_panel as save_panel_image, save_portrait as save_portrait_image  # noqa: E402
+from services.llm_service import build_context_summary, generate_suggestions as generate_llm_suggestions  # noqa: E402
+from database import connect, init_database  # noqa: E402
+from ai import TOOLS as AI_TOOLS, generate as generate_suggestions  # noqa: E402
+from illustration import render_panel as render_panel_image, description_from_scene  # noqa: E402
+
 INSTANCE = ROOT / "instance"
 INSTANCE.mkdir(parents=True, exist_ok=True)
 
@@ -66,8 +75,10 @@ init_database(app.config["DATABASE"])
 
 ALLOWED_SETTINGS = {"theme", "autosave", "notifications", "default_genre", "default_writing_style", "default_art_style", "page_size", "author_name", "cover_page", "sidebar_collapsed", "include_characters"}
 WORLD_FIELDS = {"title", "genre", "writing_style", "art_style", "description", "first_spark", "story_seed", "character_seed", "status", "cover_upload_id"}
-CHARACTER_FIELDS = {"name", "role", "age", "appearance", "personality", "background", "motivation", "strengths", "weaknesses", "goals", "secrets", "visual", "portrait_upload_id"}
-PANEL_FIELDS = {"description", "dialogue", "caption", "art_style", "mood", "lighting", "camera", "setting", "action", "layout", "image_upload_id", "character_refs"}
+CHARACTER_FIELDS = {"name", "role", "age", "appearance", "personality", "background", "motivation", "strengths", "weaknesses", "goals", "secrets", "visual", "portrait_upload_id", "reference_locked"}
+PANEL_FIELDS = {"description", "visual_prompt", "dialogue", "caption", "art_style", "mood", "lighting", "camera", "setting", "action", "layout", "image_upload_id", "character_refs"}
+CHARACTER_IMAGE_DIR = ROOT / "static" / "images" / "characters"
+GENERATED_COMIC_DIR = ROOT.parent / "generated" / "comics"
 RELATIONSHIP_DIRECTIONS = {"forward", "backward", "bidirectional"}
 ALLOWED_STATUSES = {"Draft", "Completed", "Archived"}
 MAX_TEXT = 50000
@@ -153,10 +164,24 @@ def store_generated_image(data: bytes, label: str) -> tuple[str, str]:
     return upload_id, upload_url(upload_id)
 
 
+def publish_generated_image(data: bytes, label: str, folder: Path, filename: str) -> tuple[str, str]:
+    """Write a real local PNG draft and register it as a project-scoped upload."""
+
+    folder.mkdir(parents=True, exist_ok=True)
+    destination = folder / filename
+    destination.write_bytes(data)
+    try:
+        return store_generated_image(data, label)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+
+
 def serialize_character(row: sqlite3.Row) -> dict[str, Any]:
     result = dict(row)
     result["visual"] = parse_json(result.pop("visual_json", "{}"), {})
     result["portrait_url"] = upload_url(result.get("portrait_upload_id"))
+    result["reference_locked"] = bool(result.get("reference_locked"))
     return result
 
 
@@ -164,6 +189,7 @@ def serialize_panel(row: sqlite3.Row) -> dict[str, Any]:
     result = dict(row)
     result["image_url"] = upload_url(result.pop("image_upload_id", None))
     result["character_refs"] = parse_json(result.pop("character_refs_json", "[]"), [])
+    result.setdefault("visual_prompt", "")
     return result
 
 
@@ -210,11 +236,19 @@ def panel_characters(world_id: str, refs: list[str]) -> list[dict[str, Any]]:
     return [by_id[item] for item in ids if item in by_id]
 
 
-def panel_breakdown(scene: dict[str, Any], world: dict[str, Any], characters: list[dict[str, Any]], index: int, total: int) -> dict[str, str]:
+def panel_breakdown(scene: dict[str, Any], world: dict[str, Any], characters: list[dict[str, Any]], index: int, total: int) -> dict[str, Any]:
     """Build a grounded panel brief from the author's saved scene and cast."""
     content = str(scene.get("content") or "").strip()
     sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", content) if part.strip()] or ["The page is still waiting for its first moment."]
     action = sentences[min(index, len(sentences) - 1)][:500]
+    llm_result = generate_llm_suggestions({
+        "tool": "Scene-to-panel breakdown",
+        "context": build_context_summary(world, scene, characters, [], content, action),
+        "selection": action,
+        "variant": index,
+        "count": 1,
+    })
+    llm_options = [str(item) for item in llm_result.get("options", []) if str(item).strip()]
     setting = str(world.get("description") or world.get("first_spark") or world.get("title") or "the story world")[:240]
     moods = ["quiet", "warm", "tense", "hopeful", "mysterious"]
     cameras = ["wide shot", "medium shot", "close-up", "low angle", "over-the-shoulder"]
@@ -234,8 +268,14 @@ def panel_breakdown(scene: dict[str, Any], world: dict[str, Any], characters: li
         f"{action} Setting: {setting}. Cast: {names}. "
         f"Camera: {camera}. Mood: {mood}. Lighting: {light}. Panel {index + 1} of {total}."
     )[:2000]
+    visual_prompt = (
+        llm_options[0]
+        if llm_options
+        else f"Panel {index + 1}: {action[:180]} in {world.get('art_style') or 'Watercolor storybook'} style."
+    )[:2000]
     return {
         "description": description,
+        "visual_prompt": visual_prompt,
         "setting": setting,
         "action": action,
         "mood": mood,
@@ -703,7 +743,7 @@ def world_characters(world_id: str):
         return jsonify([serialize_character(row) for row in rows])
     body = json_body()
     name = clean_text(body.get("name"), "Name", 100, required=True)
-    values = {field: clean_text(body.get(field), field.title(), 4000) for field in CHARACTER_FIELDS - {"age", "visual", "portrait_upload_id", "name"}}
+    values = {field: clean_text(body.get(field), field.title(), 4000) for field in CHARACTER_FIELDS - {"age", "visual", "portrait_upload_id", "reference_locked", "name"}}
     age = body.get("age")
     if age in ("", None):
         age = None
@@ -720,7 +760,7 @@ def world_characters(world_id: str):
     character_id = new_id()
     timestamp = now()
     with connect(app.config["DATABASE"]) as db:
-        db.execute("INSERT INTO characters (id, project_id, world_id, name, role, age, appearance, personality, background, motivation, strengths, weaknesses, goals, secrets, visual_json, portrait_upload_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (character_id, project_id, world_id, name, values["role"], age, values["appearance"], values["personality"], values["background"], values["motivation"], values["strengths"], values["weaknesses"], values["goals"], values["secrets"], json.dumps(visual, ensure_ascii=False), portrait_id, timestamp, timestamp))
+        db.execute("INSERT INTO characters (id, project_id, world_id, name, role, age, appearance, personality, background, motivation, strengths, weaknesses, goals, secrets, visual_json, portrait_upload_id, reference_locked, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (character_id, project_id, world_id, name, values["role"], age, values["appearance"], values["personality"], values["background"], values["motivation"], values["strengths"], values["weaknesses"], values["goals"], values["secrets"], json.dumps(visual, ensure_ascii=False), portrait_id, 0, timestamp, timestamp))
         update_world_timestamp(db, world_id, project_id, timestamp)
         row = db.execute("SELECT * FROM characters WHERE id = ? AND project_id = ?", (character_id, project_id)).fetchone()
     return jsonify(serialize_character(row)), 201
@@ -731,9 +771,16 @@ def update_character(character_id: str):
     character = scoped_row("characters", character_id)
     body = json_body()
     updates: dict[str, Any] = {}
+    wants_unlock = body.get("reference_locked") is False
+    if character["reference_locked"] and not wants_unlock and ({"visual", "portrait_upload_id"} & set(body)):
+        abort(409, description="Unlock this character's reference before changing their saved look.")
     for field in CHARACTER_FIELDS.intersection(body):
         value = body[field]
-        if field == "name":
+        if field == "reference_locked":
+            if not isinstance(value, bool):
+                abort(400, description="Reference lock must be true or false.")
+            updates[field] = 1 if value else 0
+        elif field == "name":
             updates[field] = clean_text(value, "Name", 100, required=True)
         elif field == "age":
             if value in ("", None):
@@ -773,6 +820,82 @@ def delete_character(character_id: str):
         db.execute("DELETE FROM characters WHERE id = ? AND project_id = ?", (character_id, current_project_id()))
         update_world_timestamp(db, character["world_id"], current_project_id())
     return jsonify({"deleted": True})
+
+
+@app.get("/api/generation/modes")
+def generation_modes():
+    """Report the active local/mock generation configuration to the UI."""
+
+    from services.image_service import generation_mode as image_mode
+    from services.llm_service import generation_mode as llm_mode
+
+    return jsonify({"llm": llm_mode(), "image": image_mode(), "offline_only": True})
+
+
+@app.post("/api/characters/<character_id>/portrait/generate")
+def generate_character_portrait(character_id: str):
+    """Render a deterministic local portrait draft from the saved visual controls."""
+
+    character = scoped_row("characters", character_id)
+    if character["reference_locked"]:
+        abort(409, description="Unlock this character's reference before generating another portrait.")
+    body = json_body()
+    visual = parse_json(character["visual_json"], {})
+    if isinstance(body.get("visual"), dict) and len(json.dumps(body["visual"])) <= 10000:
+        visual = body["visual"]
+    with connect(app.config["DATABASE"]) as db:
+        world = db.execute("SELECT art_style FROM worlds WHERE id = ? AND project_id = ?", (character["world_id"], current_project_id())).fetchone()
+    art_style = clean_text(body.get("art_style"), "Art style", 100) or (world["art_style"] if world else "") or "Watercolor storybook"
+    try:
+        filename, data = save_portrait_image(
+            CHARACTER_IMAGE_DIR,
+            character["name"],
+            visual,
+            art_style=art_style,
+            mood=clean_text(body.get("mood"), "Mood", 100),
+            lighting=clean_text(body.get("lighting"), "Lighting", 100),
+            variant=int(body.get("variant", 0) or 0),
+        )
+        upload_id, url = publish_generated_image(data, f"portrait-{character_id}", CHARACTER_IMAGE_DIR, filename)
+    except Exception:
+        logger.exception("Character portrait generation failed")
+        abort(500, description="The character portrait could not be rendered locally.")
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("UPDATE characters SET portrait_upload_id = ?, visual_json = ?, updated_at = ? WHERE id = ? AND project_id = ?", (upload_id, json.dumps(visual, ensure_ascii=False), now(), character_id, current_project_id()))
+        update_world_timestamp(db, character["world_id"], current_project_id())
+        row = db.execute("SELECT * FROM characters WHERE id = ? AND project_id = ?", (character_id, current_project_id())).fetchone()
+    result = serialize_character(row)
+    result.update({"url": url, "local_path": f"flask_app/static/images/characters/{filename}", "source": "local"})
+    return jsonify(result), 201
+
+
+@app.post("/api/characters/<character_id>/portrait/draw")
+def save_drawn_character_portrait(character_id: str):
+    """Persist a canvas-drawn portrait as a real PNG and a project-scoped upload."""
+
+    character = scoped_row("characters", character_id)
+    if character["reference_locked"]:
+        abort(409, description="Unlock this character's reference before drawing a new portrait.")
+    body = json_body()
+    data_url = str(body.get("image") or "")
+    header, separator, encoded = data_url.partition(",")
+    if not separator or not header.startswith("data:image/png") or "base64" not in header:
+        abort(400, description="Send the canvas image as a PNG data URL.")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        abort(400, description="The drawing data could not be decoded.")
+    if not data or len(data) > 5 * 1024 * 1024 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        abort(400, description="The drawing must be a PNG no larger than 5 MB.")
+    filename = f"drawn-{new_id()}.png"
+    upload_id, url = publish_generated_image(data, f"drawn-{character_id}", CHARACTER_IMAGE_DIR, filename)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("UPDATE characters SET portrait_upload_id = ?, updated_at = ? WHERE id = ? AND project_id = ?", (upload_id, now(), character_id, current_project_id()))
+        update_world_timestamp(db, character["world_id"], current_project_id())
+        row = db.execute("SELECT * FROM characters WHERE id = ? AND project_id = ?", (character_id, current_project_id())).fetchone()
+    result = serialize_character(row)
+    result.update({"url": url, "local_path": f"flask_app/static/images/characters/{filename}", "source": "canvas"})
+    return jsonify(result), 201
 
 
 @app.route("/api/worlds/<world_id>/relationships", methods=["GET", "POST"])
@@ -882,7 +1005,7 @@ def _insert_panel(scene_id: str, body: dict[str, Any]) -> dict[str, Any]:
         for character_id in refs:
             if not db.execute("SELECT 1 FROM characters WHERE id = ? AND world_id = ? AND project_id = ?", (character_id, scene["world_id"], project_id)).fetchone():
                 abort(400, description="Panel character references must belong to this world.")
-        db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, dialogue, caption, art_style, mood, lighting, camera, setting, action, character_refs_json, layout, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (panel_id, project_id, scene["world_id"], scene_id, position, clean_text(body.get("description"), "Panel description", 2000), clean_text(body.get("dialogue"), "Dialogue", 2000), clean_text(body.get("caption"), "Caption", 2000), clean_text(body.get("art_style"), "Art style", 100), clean_text(body.get("mood"), "Mood", 100), clean_text(body.get("lighting"), "Lighting", 100), clean_text(body.get("camera"), "Camera", 100), clean_text(body.get("setting"), "Setting", 2000), clean_text(body.get("action"), "Action", 2000), json.dumps(list(dict.fromkeys(refs))), clean_text(body.get("layout", "Grid"), "Layout", 40) or "Grid", timestamp, timestamp))
+        db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, visual_prompt, dialogue, caption, art_style, mood, lighting, camera, setting, action, character_refs_json, layout, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (panel_id, project_id, scene["world_id"], scene_id, position, clean_text(body.get("description"), "Panel description", 2000), clean_text(body.get("visual_prompt"), "Visual prompt", 2000), clean_text(body.get("dialogue"), "Dialogue", 2000), clean_text(body.get("caption"), "Caption", 2000), clean_text(body.get("art_style"), "Art style", 100), clean_text(body.get("mood"), "Mood", 100), clean_text(body.get("lighting"), "Lighting", 100), clean_text(body.get("camera"), "Camera", 100), clean_text(body.get("setting"), "Setting", 2000), clean_text(body.get("action"), "Action", 2000), json.dumps(list(dict.fromkeys(refs))), clean_text(body.get("layout", "Grid"), "Layout", 40) or "Grid", timestamp, timestamp))
         update_world_timestamp(db, scene["world_id"], project_id, timestamp)
         row = db.execute("SELECT * FROM panels WHERE id = ? AND project_id = ?", (panel_id, project_id)).fetchone()
     return serialize_panel(row)
@@ -1372,33 +1495,47 @@ def regenerate_panel(panel_id: str):
     refs = parse_json(panel["character_refs_json"], [])
     characters = panel_characters(panel["world_id"], refs)
     with connect(app.config["DATABASE"]) as db:
-        world = db.execute("SELECT art_style FROM worlds WHERE id = ? AND project_id = ?", (panel["world_id"], current_project_id())).fetchone()
+        world = db.execute("SELECT * FROM worlds WHERE id = ? AND project_id = ?", (panel["world_id"], current_project_id())).fetchone()
+        total = db.execute("SELECT COUNT(*) FROM panels WHERE scene_id = ? AND project_id = ?", (panel["scene_id"], current_project_id())).fetchone()[0]
     art_style = panel["art_style"] or (world["art_style"] if world else "") or "Watercolor storybook"
+    prompt_result = generate_llm_suggestions({
+        "tool": "Scene-to-panel breakdown",
+        "context": build_context_summary(dict(world) if world else {}, None, characters, [], panel["action"] or panel["description"], panel["visual_prompt"] or panel["action"]),
+        "selection": panel["visual_prompt"] or panel["action"] or panel["description"],
+        "variant": variant,
+        "count": 1,
+    })
+    prompt_options = [str(item) for item in prompt_result.get("options", []) if str(item).strip()]
+    visual_prompt = (panel["visual_prompt"] or (prompt_options[0] if prompt_options else panel["description"]))[:2000]
+    render_request = {
+        "description": visual_prompt or panel["description"],
+        "art_style": art_style,
+        "mood": panel["mood"],
+        "lighting": panel["lighting"],
+        "camera": panel["camera"],
+        "character_count": len(characters),
+        "variant": variant,
+        "webtoon": panel["layout"] == "Vertical Webtoon",
+        "characters": characters,
+        "setting": panel["setting"],
+        "action": panel["action"],
+        "panel_number": panel["position"] + 1,
+        "total_panels": max(1, total),
+    }
     try:
-        data = render_panel_image(
-            panel["description"],
-            art_style,
-            panel["mood"],
-            panel["lighting"],
-            panel["camera"],
-            len(characters),
-            variant,
-            panel["layout"] == "Vertical Webtoon",
-            characters,
-            panel["setting"],
-            panel["action"],
-        )
+        filename, data = save_panel_image(GENERATED_COMIC_DIR, panel["scene_id"], panel["position"] + 1, render_request)
+        upload_id, url = publish_generated_image(data, f"panel-{panel_id}", GENERATED_COMIC_DIR, filename)
     except Exception:
         logger.exception("Panel illustration failed")
         abort(500, description="The panel illustration could not be rendered from the saved character references.")
-    upload_id, url = store_generated_image(data, f"panel-{panel_id}")
     with connect(app.config["DATABASE"]) as db:
-        db.execute("UPDATE panels SET image_upload_id = ?, updated_at = ? WHERE id = ? AND project_id = ?", (upload_id, now(), panel_id, current_project_id()))
+        db.execute("UPDATE panels SET image_upload_id = ?, visual_prompt = ?, updated_at = ? WHERE id = ? AND project_id = ?", (upload_id, visual_prompt, now(), panel_id, current_project_id()))
         update_world_timestamp(db, panel["world_id"], current_project_id())
         row = db.execute("SELECT * FROM panels WHERE id = ? AND project_id = ?", (panel_id, current_project_id())).fetchone()
     create_study_event_internal("comic", "regenerate_panel", {"panel_id": panel_id, "world_id": panel["world_id"], "scene_id": panel["scene_id"]})
     result = serialize_panel(row)
     result["url"] = url
+    result["local_path"] = f"generated/comics/{filename}"
     return jsonify(result)
 
 
@@ -1420,36 +1557,45 @@ def generate_scene_panels(scene_id: str):
     # Build every brief and illustration before touching panels. If a render
     # fails, no partial or unillustrated panels are silently left behind.
     breakdowns = [panel_breakdown(scene_detail, world, characters, index, count) for index in range(count)]
-    rendered: list[bytes] = []
+    prepared: list[tuple[dict[str, Any], str, bytes]] = []
     for index, brief in enumerate(breakdowns):
         referenced = panel_characters(scene["world_id"], brief["character_refs"])
+        render_request = {
+            "description": brief["visual_prompt"] or brief["description"],
+            "art_style": art_style,
+            "mood": brief["mood"],
+            "lighting": brief["lighting"],
+            "camera": brief["camera"],
+            "character_count": len(referenced),
+            "variant": index,
+            "webtoon": layout == "Vertical Webtoon",
+            "characters": referenced,
+            "setting": brief["setting"],
+            "action": brief["action"],
+            "panel_number": index + 1,
+            "total_panels": count,
+        }
         try:
-            rendered.append(render_panel_image(
-                brief["description"],
-                art_style,
-                brief["mood"],
-                brief["lighting"],
-                brief["camera"],
-                len(referenced),
-                index,
-                layout == "Vertical Webtoon",
-                referenced,
-                brief["setting"],
-                brief["action"],
-            ))
+            filename, data = save_panel_image(GENERATED_COMIC_DIR, scene_id, index + 1, render_request)
         except Exception:
             logger.exception("Scene panel illustration failed")
             abort(500, description=f"Panel {index + 1} could not be illustrated from the saved scene and cast.")
+        prepared.append((brief, filename, data))
 
-    upload_ids = [store_generated_image(data, f"panel-{index + 1}")[0] for index, data in enumerate(rendered)]
-    for brief, upload_id in zip(breakdowns, upload_ids):
+    local_paths: dict[str, str] = {}
+    for brief, filename, data in prepared:
+        upload_id, _ = publish_generated_image(data, "panel", GENERATED_COMIC_DIR, filename)
         panel = _insert_panel(scene_id, {**brief, "layout": layout})
+        local_paths[panel["id"]] = f"generated/comics/{filename}"
         with connect(app.config["DATABASE"]) as db:
             db.execute("UPDATE panels SET image_upload_id = ? WHERE id = ? AND project_id = ?", (upload_id, panel["id"], current_project_id()))
     with connect(app.config["DATABASE"]) as db:
         rows = db.execute("SELECT * FROM panels WHERE scene_id = ? AND project_id = ? ORDER BY position", (scene_id, current_project_id())).fetchall()
     create_study_event_internal("comic", "generate_panels", {"scene_id": scene_id, "world_id": scene["world_id"], "count": count})
-    return jsonify([serialize_panel(row) for row in rows]), 201
+    panels = [serialize_panel(row) for row in rows]
+    for panel in panels:
+        panel["local_path"] = local_paths.get(panel["id"], "")
+    return jsonify(panels), 201
 
 
 @app.get("/api/worlds/<world_id>/export/story")

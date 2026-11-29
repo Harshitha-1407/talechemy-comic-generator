@@ -1,72 +1,104 @@
 # Talechemy
 
-A human-led story and comic workspace. The Flask + SQLite backend owns all project data; the Next.js app is the frontend and talks to it through the REST API. The original Flask-rendered UI remains available at `http://localhost:5000` as a standalone fallback.
+A human-led story and comic workspace built with Python, Flask, SQLite, and plain HTML/CSS/JS. The Flask UI at `http://localhost:5000` is the primary experience for the local generation tools. The Next.js app is left unchanged and remains an optional API client.
 
 ## What works now
 
-1. **Foundation:** Flask routes, SQLite schema, signed workspace sessions, project-scoped queries, validated uploads, and export endpoints.
-2. **Creative workspace:** World CRUD, character dossiers and visual references, relationships, manuscript autosave/history, and scene-linked comic panels.
+1. **Foundation:** Flask routes, additive SQLite migrations, signed workspace sessions, project-scoped queries, validated uploads, and export endpoints.
+2. **Creative workspace:** World CRUD, character dossiers, relationship map, manuscript autosave/history, and scene-linked comic panels.
 3. **Review and study:** Content-derived insights, story/comic PDF exports, preferences, writing activity, ratings, and CSV study export.
-4. **Offline Muse & panels:** A deterministic local idea engine and local panel renderer work without provider keys. AI suggestions never overwrite writing: Accept, Edit, Reject, and Regenerate are explicit and recorded. No external AI service is called.
+4. **Offline generation:** Deterministic, context-aware local mock ideas and real local PNG drafts for portraits and comic panels. No provider keys, network calls, or browser-side model configuration.
 
-This is a local, single-user workspace. Add authentication and shared persistent storage before exposing it to multiple users or deploying across instances.
+## Local run (Flask UI)
 
-## Setup
-
-Requires Python 3.10+ (tested on 3.10.11) and Node.js with pnpm.
+Requires Python 3.10+ (tested on 3.10.11).
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 python -m pip install -r requirements.txt
-pnpm install
+python flask_app/server.py
 ```
+
+Open `http://localhost:5000`. Check health at `http://localhost:5000/api/health`.
 
 Optional demo data:
 
 ```bash
-pnpm seed
-# or: python flask_app/seed.py
+python flask_app/seed.py
 ```
 
-## Run the app
+SQLite data, the signed session key, and uploaded images live under `flask_app/instance/` and are excluded from Git. Generated drafts are written as real files to:
 
-Start the backend first:
+- `flask_app/static/images/characters/` — generated and canvas-drawn portraits
+- `generated/comics/` — generated panel drafts
+
+Both folders include a `.gitkeep`; the generated PNGs themselves are ignored.
+
+To use another database path, set `TALECHEMY_DATABASE`. Set `FLASK_SECRET_KEY` to a stable, private value when hosting beyond local development.
+
+## Offline services
+
+Two swappable service layers own generation:
+
+- `services/llm_service.py` — provider interface, deterministic mock, and explicit real-provider stub.
+- `services/image_service.py` — provider interface, deterministic Pillow renderers, and local file helpers.
+
+`flask_app/ai.py` and `flask_app/illustration.py` are thin compatibility wrappers, so existing routes and tests keep working while the service implementation can change.
+
+### Character Studio
+
+- Edit layered look controls: hairstyle, length, color, eye shape/color, skin tone, facial detail, expression, outfit, accessories, art style, mood, lighting, and camera.
+- **Generate local portrait** renders a PNG from the current layers and saves it as a project-scoped reference.
+- **Draw on canvas** opens an HTML5 painting canvas with brush, eraser, color palette, size, undo, clear, and save. The saved drawing is a real PNG and an upload row.
+- **Lock reference** fixes the current look and portrait for this project. Unlock before changing the look or regenerating.
+
+### Comic Studio
+
+- Build a scene-to-panel breakdown with an adjustable 1–12 panel count.
+- Add, edit, delete, drag-reorder, and switch between Grid and Vertical Webtoon layouts.
+- Each panel stores a `visual_prompt`, setting, action, dialogue/caption overlays, art direction, and cast references.
+- Regenerate one panel at a time with a shimmer state; other panels stay untouched.
+- Every illustration is a deterministic local draft rendered from saved notes and character looks.
+
+### Swapping in a real provider
+
+Default mode is mock and requires no keys or network. The service layers are selected by environment variables:
 
 ```bash
-python flask_app/server.py
+# Default: offline deterministic generation
+TALECHEMY_LLM_PROVIDER=mock
+TALECHEMY_IMAGE_PROVIDER=mock
+
+# Explicit stub: fails clearly until an adapter is implemented
+TALECHEMY_LLM_PROVIDER=real
+TALECHEMY_IMAGE_PROVIDER=real
+
+# Disable generation
+TALECHEMY_LLM_PROVIDER=none
+TALECHEMY_IMAGE_PROVIDER=none
 ```
 
-Then, in a second terminal, start the Next.js frontend:
+To connect a hosted service, implement `LlmProvider` or `ImageProvider` in the corresponding module (or replace `RealLlmProviderStub` / `RealImageProviderStub`) and keep the provider output shapes unchanged. Never put provider keys in the browser.
 
-```bash
-pnpm dev
-```
+### Privacy and suggestions
 
-Open:
-
-- Next.js frontend: `http://localhost:3000`
-- Flask UI / API health: `http://localhost:5000/api/health`
-
-`next.config.mjs` rewrites `/api`, `/uploads`, and `/assets` to `http://127.0.0.1:5000`, so the Flask server must be running on port 5000 for the Next.js UI to load data. If you change `PORT` for Flask, update those rewrites too.
-
-SQLite data, the signed session key, and uploaded images live under `flask_app/instance/` and are excluded from Git. To use another database path, set `TALECHEMY_DATABASE`. Set `FLASK_SECRET_KEY` to a stable, private value when hosting beyond local development.
-
-## Offline AI and illustrations
-
-- The Muse tools are grounded in the saved world, scene, characters, and relationships. They produce deterministic local ideas, not model-generated text from a provider.
-- Suggestions are stored in `ai_suggestions` with their decision. Accept/Edit appends the chosen idea to the scene after saving the previous version; Reject leaves writing untouched.
-- Comic panels are rendered locally as PNGs with Pillow and saved through the normal upload records. Generation and regeneration are per-panel or per-scene; existing panels are not silently overwritten.
-- No API keys are collected, required, or read from the browser. Adding a real provider would be a separate server-side integration.
-
-World, chapter, scene, character, relationship, panel, upload, suggestion, and study-record queries are scoped to the project ID in the signed browser session. Uploaded images are limited to 5 MB and PNG/JPEG/WebP. Do not commit the `instance/` folder.
-
-Story export supports Markdown, plain text, and PDF; comic PDF export includes the saved panel illustrations, descriptions, and dialogue.
+- AI suggestions are stored in `ai_suggestions` with their decision and never overwrite scene text until an explicit Accept/Edit action; Reject leaves writing untouched.
+- All world, chapter, scene, character, relationship, panel, upload, suggestion, and study queries are scoped to the project ID in the signed browser session.
+- Uploaded images are limited to 5 MB and PNG/JPEG/WebP.
+- Story export supports Markdown, plain text, and PDF. Comic PDF export includes saved panel illustrations, descriptions, and dialogue.
 
 ## Tests and checks
 
 ```bash
+node --check flask_app/static/app.js
 python -m unittest discover -s flask_app -p 'test_*.py' -v
+python -m compileall -q services flask_app
+```
+
+The Next.js project remains unchanged; its original checks still apply if you work on it:
+
+```bash
 pnpm exec tsc --noEmit
 pnpm exec next build
 ```

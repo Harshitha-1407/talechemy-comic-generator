@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import io
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -8,7 +11,9 @@ from pathlib import Path
 import database
 from database import init_database
 from illustration import render_panel
+from PIL import Image
 from server import app
+from services import llm_service, image_service
 
 
 class TalechemyApiTests(unittest.TestCase):
@@ -352,6 +357,160 @@ class TalechemyApiTests(unittest.TestCase):
         espresso = render_panel("Mara enters the room.", characters=[{"name": "Mara", "visual": {"hair_color": "Espresso"}}])
         copper = render_panel("Mara enters the room.", characters=[{"name": "Mara", "visual": {"hair_color": "Copper"}}])
         self.assertNotEqual(espresso, copper)
+
+
+    def test_llm_service_is_deterministic_contextual_and_mode_swappable(self):
+        previous = os.environ.get("TALECHEMY_LLM_PROVIDER")
+        try:
+            self.assertIsInstance(llm_service.get_llm_provider("mock"), llm_service.MockLlmProvider)
+            context = llm_service.build_context_summary(
+                {"title": "Lantern Tide", "genre": "Fantasy", "art_style": "Ink & wash", "first_spark": "A map that redraws itself"},
+                {"title": "The crossing", "content": "Mara found the map."},
+                [{"name": "Mara Vale", "role": "Cartographer"}],
+                [],
+                "Mara found the map.",
+                "Mara found the map.",
+            )
+            request = {"tool": "Brainstorm", "context": context, "selection": "Mara found the map.", "variant": 1, "count": 3}
+            first = llm_service.MockLlmProvider().generate(request)
+            second = llm_service.MockLlmProvider().generate(request)
+            self.assertEqual(first["options"], second["options"])
+            self.assertEqual(first["source"], "local")
+            joined = " ".join(first["options"]).lower()
+            self.assertIn("mara", joined)
+            self.assertIn("fantasy", joined)
+            self.assertIn("lantern tide", joined)
+
+            panels = llm_service.MockLlmProvider().generate({
+                "tool": "Scene-to-panel breakdown", "context": context,
+                "selection": "Mara found the map.", "variant": 0, "count": 6,
+            })
+            self.assertEqual(len(panels["options"]), 6)
+
+            os.environ["TALECHEMY_LLM_PROVIDER"] = "real"
+            with self.assertRaises(RuntimeError):
+                llm_service.generate_suggestions(request)
+        finally:
+            if previous is None:
+                os.environ.pop("TALECHEMY_LLM_PROVIDER", None)
+            else:
+                os.environ["TALECHEMY_LLM_PROVIDER"] = previous
+
+    def test_image_service_writes_local_pngs_and_rejects_real_mode_stub(self):
+        previous = os.environ.get("TALECHEMY_IMAGE_PROVIDER")
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                filename, data = image_service.save_portrait(
+                    folder, "Mara", {"hair_color": "Copper"}, art_style="Watercolor storybook"
+                )
+                self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertTrue((Path(folder) / filename).exists())
+
+                espresso, _ = image_service.save_portrait(folder, "Mara", {"hair_color": "Espresso"})
+                copper, _ = image_service.save_portrait(folder, "Mara", {"hair_color": "Copper"})
+                self.assertNotEqual(espresso, copper)
+                self.assertNotEqual(espresso, filename)
+
+                panel_name, panel_data = image_service.save_panel(folder, "scene-1", 2, {
+                    "description": "A lantern appeared", "art_style": "Manga ink",
+                    "mood": "tense", "lighting": "moonlight", "camera": "close-up",
+                    "character_count": 1, "variant": 3, "panel_number": 2, "total_panels": 4,
+                    "characters": [{"name": "Mara", "visual": {"hair_color": "Copper"}}],
+                })
+                self.assertTrue(panel_data.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertTrue((Path(folder) / panel_name).exists())
+
+            os.environ["TALECHEMY_IMAGE_PROVIDER"] = "real"
+            with self.assertRaises(RuntimeError):
+                image_service.get_image_provider().render_portrait({"name": "Mara"})
+        finally:
+            if previous is None:
+                os.environ.pop("TALECHEMY_IMAGE_PROVIDER", None)
+            else:
+                os.environ["TALECHEMY_IMAGE_PROVIDER"] = previous
+
+    def test_generation_modes_route_reports_offline_defaults(self):
+        modes = self.client.get("/api/generation/modes").get_json()
+        self.assertEqual(modes["llm"], "mock")
+        self.assertEqual(modes["image"], "mock")
+        self.assertTrue(modes["offline_only"])
+
+    def test_character_portrait_generation_and_canvas_drawing_persist_local_files(self):
+        world = self.create_world()
+        character = self.client.post(f"/api/worlds/{world['id']}/characters", json={
+            "name": "Mara Vale", "visual": {"hair_color": "Copper", "hairstyle": "Soft braid"},
+        }).get_json()
+        repo_root = Path(__file__).resolve().parent.parent
+        generated = self.client.post(f"/api/characters/{character['id']}/portrait/generate", json={
+            "visual": {"hair_color": "Copper", "hairstyle": "Soft braid", "mood": "Warm"},
+            "mood": "Warm", "lighting": "Golden hour", "variant": 2,
+        })
+        self.assertEqual(generated.status_code, 201, generated.get_json())
+        portrait = generated.get_json()
+        self.assertTrue(portrait["portrait_url"])
+        self.assertIn("flask_app/static/images/characters/", portrait["local_path"])
+        portrait_path = repo_root / portrait["local_path"]
+
+        buffer = io.BytesIO()
+        Image.new("RGB", (24, 24), "#FDFCF0").save(buffer, format="PNG")
+        data_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+        drawn = self.client.post(f"/api/characters/{character['id']}/portrait/draw", json={"image": data_url})
+        self.assertEqual(drawn.status_code, 201, drawn.get_json())
+        drawing = drawn.get_json()
+        drawing_path = repo_root / drawing["local_path"]
+        try:
+            self.assertTrue(portrait_path.exists())
+            self.assertTrue(drawing_path.exists())
+            self.assertTrue(portrait_path.read_bytes().startswith(b"\x89PNG"))
+            self.assertTrue(drawing_path.read_bytes().startswith(b"\x89PNG"))
+            self.assertNotEqual(portrait["portrait_upload_id"], drawing["portrait_upload_id"])
+        finally:
+            portrait_path.unlink(missing_ok=True)
+            drawing_path.unlink(missing_ok=True)
+
+    def test_character_reference_lock_blocks_look_changes_until_unlocked(self):
+        world = self.create_world()
+        character = self.client.post(f"/api/worlds/{world['id']}/characters", json={"name": "Ivo"}).get_json()
+        locked = self.client.patch(f"/api/characters/{character['id']}", json={"reference_locked": True})
+        self.assertEqual(locked.status_code, 200)
+        self.assertTrue(locked.get_json()["reference_locked"])
+        blocked = self.client.patch(f"/api/characters/{character['id']}", json={"visual": {"hair_color": "Teal"}})
+        self.assertEqual(blocked.status_code, 409)
+        blocked_generation = self.client.post(f"/api/characters/{character['id']}/portrait/generate", json={})
+        self.assertEqual(blocked_generation.status_code, 409)
+        unlocked = self.client.patch(f"/api/characters/{character['id']}", json={"reference_locked": False})
+        self.assertEqual(unlocked.status_code, 200)
+        allowed = self.client.patch(f"/api/characters/{character['id']}", json={"visual": {"hair_color": "Teal"}})
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed.get_json()["visual"]["hair_color"], "Teal")
+
+    def test_panel_visual_prompt_and_single_panel_regeneration(self):
+        world = self.create_world()
+        scene_id = world["chapters"][0]["scenes"][0]["id"]
+        self.client.patch(f"/api/scenes/{scene_id}", json={"content": "A lantern appeared. Mara stepped closer."})
+        generated = self.client.post(f"/api/scenes/{scene_id}/panels/generate", json={"count": 2})
+        self.assertEqual(generated.status_code, 201, generated.get_json())
+        panels = generated.get_json()
+        self.assertTrue(all(panel["visual_prompt"] for panel in panels))
+
+        repo_root = Path(__file__).resolve().parent.parent
+        paths = [repo_root / panel["local_path"] for panel in panels]
+        updated = self.client.patch(f"/api/panels/{panels[0]['id']}", json={"visual_prompt": "Close-up of the lantern."})
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.get_json()["visual_prompt"], "Close-up of the lantern.")
+
+        regenerated = self.client.post(f"/api/panels/{panels[0]['id']}/regenerate", json={"variant": 5})
+        self.assertEqual(regenerated.status_code, 200, regenerated.get_json())
+        result = regenerated.get_json()
+        paths.append(repo_root / result["local_path"])
+        self.assertNotEqual(result["image_url"], panels[0]["image_url"])
+        self.assertEqual(result["visual_prompt"], "Close-up of the lantern.")
+        try:
+            after = self.client.get(f"/api/scenes/{scene_id}/panels").get_json()
+            self.assertEqual([panel["image_url"] for panel in after[1:]], [panel["image_url"] for panel in panels[1:]])
+        finally:
+            for path in paths:
+                path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

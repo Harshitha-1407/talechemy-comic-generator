@@ -9,10 +9,14 @@ SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 # Additive columns are migrated in place so existing workspaces keep their data.
 MIGRATIONS: dict[str, dict[str, str]] = {
+    "characters": {
+        "reference_locked": "INTEGER NOT NULL DEFAULT 0",
+    },
     "panels": {
         "character_refs_json": "TEXT NOT NULL DEFAULT '[]'",
         "setting": "TEXT NOT NULL DEFAULT ''",
         "action": "TEXT NOT NULL DEFAULT ''",
+        "visual_prompt": "TEXT NOT NULL DEFAULT ''",
     },
     "relationships": {
         "direction": "TEXT NOT NULL DEFAULT 'forward'",
