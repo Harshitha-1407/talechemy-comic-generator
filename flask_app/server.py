@@ -20,7 +20,7 @@ from werkzeug.utils import secure_filename
 
 from database import connect, init_database
 from ai import TOOLS as AI_TOOLS, generate as generate_suggestions
-from illustration import description_from_scene as scene_panel_description, render_panel as render_panel_image
+from illustration import render_panel as render_panel_image
 
 ROOT = Path(__file__).resolve().parent
 INSTANCE = ROOT / "instance"
@@ -67,7 +67,8 @@ init_database(app.config["DATABASE"])
 ALLOWED_SETTINGS = {"theme", "autosave", "notifications", "default_genre", "default_writing_style", "default_art_style", "page_size", "author_name", "cover_page", "sidebar_collapsed", "include_characters"}
 WORLD_FIELDS = {"title", "genre", "writing_style", "art_style", "description", "first_spark", "story_seed", "character_seed", "status", "cover_upload_id"}
 CHARACTER_FIELDS = {"name", "role", "age", "appearance", "personality", "background", "motivation", "strengths", "weaknesses", "goals", "secrets", "visual", "portrait_upload_id"}
-PANEL_FIELDS = {"description", "dialogue", "caption", "art_style", "mood", "lighting", "camera", "layout", "image_upload_id", "character_refs"}
+PANEL_FIELDS = {"description", "dialogue", "caption", "art_style", "mood", "lighting", "camera", "setting", "action", "layout", "image_upload_id", "character_refs"}
+RELATIONSHIP_DIRECTIONS = {"forward", "backward", "bidirectional"}
 ALLOWED_STATUSES = {"Draft", "Completed", "Archived"}
 MAX_TEXT = 50000
 
@@ -166,6 +167,87 @@ def serialize_panel(row: sqlite3.Row) -> dict[str, Any]:
     return result
 
 
+def serialize_relationship(row: sqlite3.Row) -> dict[str, Any]:
+    result = dict(row)
+    result["progression"] = parse_json(result.pop("progression_json", "[]"), [])
+    return result
+
+
+def clean_relationship_direction(value: Any) -> str:
+    direction = str(value or "forward").strip().lower()
+    if direction not in RELATIONSHIP_DIRECTIONS:
+        abort(400, description="Direction must be forward, backward, or bidirectional.")
+    return direction
+
+
+def clean_relationship_strength(value: Any) -> int:
+    if value in (None, ""):
+        return 3
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 5:
+        abort(400, description="Relationship strength must be a number from 1 to 5.")
+    return value
+
+
+def clean_relationship_color(value: Any) -> str:
+    color = clean_text(value, "Relationship color", 20) or ""
+    if color and not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+        abort(400, description="Relationship color must be a hex color such as #8A7AD6.")
+    return color
+
+
+def panel_characters(world_id: str, refs: list[str]) -> list[dict[str, Any]]:
+    """Resolve saved character refs into stable visual data for the renderer."""
+    ids = [str(item) for item in refs if isinstance(item, str)][:4]
+    if not ids:
+        return []
+    placeholders = ", ".join("?" for _ in ids)
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute(
+            f"SELECT * FROM characters WHERE world_id = ? AND project_id = ? AND id IN ({placeholders})",
+            (world_id, current_project_id(), *ids),
+        ).fetchall()
+    by_id = {row["id"]: serialize_character(row) for row in rows}
+    return [by_id[item] for item in ids if item in by_id]
+
+
+def panel_breakdown(scene: dict[str, Any], world: dict[str, Any], characters: list[dict[str, Any]], index: int, total: int) -> dict[str, str]:
+    """Build a grounded panel brief from the author's saved scene and cast."""
+    content = str(scene.get("content") or "").strip()
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", content) if part.strip()] or ["The page is still waiting for its first moment."]
+    action = sentences[min(index, len(sentences) - 1)][:500]
+    setting = str(world.get("description") or world.get("first_spark") or world.get("title") or "the story world")[:240]
+    moods = ["quiet", "warm", "tense", "hopeful", "mysterious"]
+    cameras = ["wide shot", "medium shot", "close-up", "low angle", "over-the-shoulder"]
+    lighting = ["soft daylight", "golden hour", "moonlight", "warm lamplight", "cool morning light"]
+    mood, camera, light = moods[index % len(moods)], cameras[index % len(cameras)], lighting[index % len(lighting)]
+
+    mentioned = [character for character in characters if any(
+        name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", action, flags=re.IGNORECASE)
+        for name in {character.get("name", ""), character.get("name", "").split()[0] if character.get("name") else ""}
+    )]
+    chosen = (mentioned or characters)[:3]
+    refs = [character["id"] for character in chosen if character.get("id")]
+    names = ", ".join(character.get("name", "") for character in chosen if character.get("name")) or "no named cast"
+    quotes = re.findall(r"[“\"]([^”\"]+)[”\"]", action)
+
+    description = (
+        f"{action} Setting: {setting}. Cast: {names}. "
+        f"Camera: {camera}. Mood: {mood}. Lighting: {light}. Panel {index + 1} of {total}."
+    )[:2000]
+    return {
+        "description": description,
+        "setting": setting,
+        "action": action,
+        "mood": mood,
+        "camera": camera,
+        "lighting": light,
+        "dialogue": quotes[0][:2000] if quotes else "",
+        "caption": action[:140],
+        "art_style": str(world.get("art_style") or "Watercolor storybook")[:100],
+        "character_refs": refs,
+    }
+
+
 def world_summary(db: sqlite3.Connection, project_id: str, world: sqlite3.Row) -> dict[str, Any]:
     result = dict(world)
     counts = db.execute(
@@ -218,9 +300,7 @@ def get_world_detail(world_id: str) -> dict[str, Any]:
             item["scenes"] = [dict(scene) for scene in db.execute("SELECT * FROM scenes WHERE chapter_id = ? AND project_id = ? ORDER BY position, created_at", (chapter["id"], project_id)).fetchall()]
             chapter_data.append(item)
         characters = [serialize_character(row) for row in db.execute("SELECT * FROM characters WHERE world_id = ? AND project_id = ? ORDER BY name COLLATE NOCASE", (world_id, project_id)).fetchall()]
-        relationships = [dict(row) for row in db.execute("SELECT * FROM relationships WHERE world_id = ? AND project_id = ? ORDER BY created_at", (world_id, project_id)).fetchall()]
-        for relation in relationships:
-            relation["progression"] = parse_json(relation.pop("progression_json", "[]"), [])
+        relationships = [serialize_relationship(row) for row in db.execute("SELECT * FROM relationships WHERE world_id = ? AND project_id = ? ORDER BY created_at", (world_id, project_id)).fetchall()]
         result = world_summary(db, project_id, world)
     result["chapters"] = chapter_data
     result["characters"] = characters
@@ -443,12 +523,12 @@ def duplicate_world(world_id: str):
             db.execute("INSERT INTO characters (id, project_id, world_id, name, role, age, appearance, personality, background, motivation, strengths, weaknesses, goals, secrets, visual_json, portrait_upload_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (new_character_id, project_id, duplicate_id, character["name"], character["role"], character["age"], character["appearance"], character["personality"], character["background"], character["motivation"], character["strengths"], character["weaknesses"], character["goals"], character["secrets"], json.dumps(character["visual"], ensure_ascii=False), character["portrait_upload_id"], timestamp, timestamp))
         for relation in detail["relationships"]:
             if relation["from_character_id"] in char_map and relation["to_character_id"] in char_map:
-                db.execute("INSERT INTO relationships (id, project_id, world_id, from_character_id, to_character_id, relationship_type, notes, progression_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (new_id(), project_id, duplicate_id, char_map[relation["from_character_id"]], char_map[relation["to_character_id"]], relation["relationship_type"], relation["notes"], json.dumps(relation["progression"], ensure_ascii=False), timestamp, timestamp))
+                db.execute("INSERT INTO relationships (id, project_id, world_id, from_character_id, to_character_id, relationship_type, notes, progression_json, direction, strength, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (new_id(), project_id, duplicate_id, char_map[relation["from_character_id"]], char_map[relation["to_character_id"]], relation["relationship_type"], relation["notes"], json.dumps(relation["progression"], ensure_ascii=False), relation.get("direction", "forward"), relation.get("strength", 3), relation.get("color", ""), timestamp, timestamp))
         for source_scene_id, copied_scene_id in scene_map.items():
             source_panels = db.execute("SELECT * FROM panels WHERE scene_id = ? AND project_id = ?", (source_scene_id, project_id)).fetchall()
             for panel in source_panels:
                 references = [char_map[item] for item in parse_json(panel["character_refs_json"], []) if item in char_map]
-                db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, dialogue, caption, art_style, mood, lighting, camera, character_refs_json, layout, image_upload_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (new_id(), project_id, duplicate_id, copied_scene_id, panel["position"], panel["description"], panel["dialogue"], panel["caption"], panel["art_style"], panel["mood"], panel["lighting"], panel["camera"], json.dumps(references), panel["layout"], panel["image_upload_id"], timestamp, timestamp))
+                db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, dialogue, caption, art_style, mood, lighting, camera, setting, action, character_refs_json, layout, image_upload_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (new_id(), project_id, duplicate_id, copied_scene_id, panel["position"], panel["description"], panel["dialogue"], panel["caption"], panel["art_style"], panel["mood"], panel["lighting"], panel["camera"], panel["setting"], panel["action"], json.dumps(references), panel["layout"], panel["image_upload_id"], timestamp, timestamp))
         if original["last_scene_id"] in scene_map:
             db.execute("UPDATE worlds SET last_scene_id = ? WHERE id = ? AND project_id = ?", (scene_map[original["last_scene_id"]], duplicate_id, project_id))
     return jsonify(get_world_detail(duplicate_id)), 201
@@ -702,12 +782,7 @@ def world_relationships(world_id: str):
     if request.method == "GET":
         with connect(app.config["DATABASE"]) as db:
             rows = db.execute("SELECT * FROM relationships WHERE world_id = ? AND project_id = ? ORDER BY created_at", (world_id, project_id)).fetchall()
-        results = []
-        for row in rows:
-            item = dict(row)
-            item["progression"] = parse_json(item.pop("progression_json"), [])
-            results.append(item)
-        return jsonify(results)
+        return jsonify([serialize_relationship(row) for row in rows])
     body = json_body()
     first = clean_text(body.get("from_character_id"), "First character", 40, required=True)
     second = clean_text(body.get("to_character_id"), "Second character", 40, required=True)
@@ -715,6 +790,9 @@ def world_relationships(world_id: str):
         abort(400, description="Choose two different characters.")
     relationship_type = clean_text(body.get("relationship_type", "Friend"), "Relationship type", 40) or "Friend"
     notes = clean_text(body.get("notes"), "Relationship notes", 2000)
+    direction = clean_relationship_direction(body.get("direction"))
+    strength = clean_relationship_strength(body.get("strength"))
+    color = clean_relationship_color(body.get("color"))
     progression = body.get("progression", [])
     if not isinstance(progression, list) or len(json.dumps(progression)) > 10000:
         abort(400, description="Progression must be a short list of notes.")
@@ -723,18 +801,22 @@ def world_relationships(world_id: str):
         for character_id in (first, second):
             if not db.execute("SELECT 1 FROM characters WHERE id = ? AND world_id = ? AND project_id = ?", (character_id, world_id, project_id)).fetchone():
                 abort(400, description="Both characters must belong to this world.")
+        existing = db.execute(
+            """SELECT 1 FROM relationships WHERE project_id = ? AND world_id = ?
+               AND ((from_character_id = ? AND to_character_id = ?) OR (from_character_id = ? AND to_character_id = ?))""",
+            (project_id, world_id, first, second, second, first),
+        ).fetchone()
+        if existing:
+            abort(409, description="These characters are already connected. Edit the existing relationship instead.")
         relationship_id = new_id()
         timestamp = now()
         try:
-            db.execute("INSERT INTO relationships (id, project_id, world_id, from_character_id, to_character_id, relationship_type, notes, progression_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (relationship_id, project_id, world_id, first, second, relationship_type, notes, json.dumps(progression, ensure_ascii=False), timestamp, timestamp))
+            db.execute("INSERT INTO relationships (id, project_id, world_id, from_character_id, to_character_id, relationship_type, notes, progression_json, direction, strength, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (relationship_id, project_id, world_id, first, second, relationship_type, notes, json.dumps(progression, ensure_ascii=False), direction, strength, color, timestamp, timestamp))
         except sqlite3.IntegrityError:
-            abort(409, description="This relationship already exists.")
+            abort(409, description="These characters are already connected. Edit the existing relationship instead.")
         update_world_timestamp(db, world_id, project_id, timestamp)
         row = db.execute("SELECT * FROM relationships WHERE id = ? AND project_id = ?", (relationship_id, project_id)).fetchone()
-    result = dict(row)
-    result["progression"] = progression
-    result.pop("progression_json", None)
-    return jsonify(result), 201
+    return jsonify(serialize_relationship(row)), 201
 
 
 @app.patch("/api/relationships/<relationship_id>")
@@ -750,14 +832,21 @@ def update_relationship(relationship_id: str):
         if not isinstance(body["progression"], list) or len(json.dumps(body["progression"])) > 10000:
             abort(400, description="Progression must be a short list of notes.")
         updates["progression_json"] = json.dumps(body["progression"], ensure_ascii=False)
+    if "direction" in body:
+        updates["direction"] = clean_relationship_direction(body["direction"])
+    if "strength" in body:
+        updates["strength"] = clean_relationship_strength(body["strength"])
+    if "color" in body:
+        updates["color"] = clean_relationship_color(body["color"])
     if not updates:
-        return jsonify({"id": relationship_id, "updated": False})
+        return jsonify(serialize_relationship(relation))
     updates["updated_at"] = now()
     with connect(app.config["DATABASE"]) as db:
         assignments = ", ".join(f"{field} = ?" for field in updates)
         db.execute(f"UPDATE relationships SET {assignments} WHERE id = ? AND project_id = ?", (*updates.values(), relationship_id, current_project_id()))
         update_world_timestamp(db, relation["world_id"], current_project_id())
-    return jsonify({"id": relationship_id, "updated": True})
+        row = db.execute("SELECT * FROM relationships WHERE id = ? AND project_id = ?", (relationship_id, current_project_id())).fetchone()
+    return jsonify(serialize_relationship(row))
 
 
 @app.delete("/api/relationships/<relationship_id>")
@@ -787,7 +876,13 @@ def _insert_panel(scene_id: str, body: dict[str, Any]) -> dict[str, Any]:
     timestamp = now()
     with connect(app.config["DATABASE"]) as db:
         position = db.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM panels WHERE scene_id = ? AND project_id = ?", (scene_id, project_id)).fetchone()[0]
-        db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, dialogue, caption, art_style, mood, lighting, camera, character_refs_json, layout, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (panel_id, project_id, scene["world_id"], scene_id, position, clean_text(body.get("description"), "Panel description", 2000), clean_text(body.get("dialogue"), "Dialogue", 2000), clean_text(body.get("caption"), "Caption", 2000), clean_text(body.get("art_style"), "Art style", 100), clean_text(body.get("mood"), "Mood", 100), clean_text(body.get("lighting"), "Lighting", 100), clean_text(body.get("camera"), "Camera", 100), json.dumps(body.get("character_refs", []) if isinstance(body.get("character_refs", []), list) else []), clean_text(body.get("layout", "Grid"), "Layout", 40) or "Grid", timestamp, timestamp))
+        refs = body.get("character_refs", [])
+        if not isinstance(refs, list) or len(refs) > 40 or any(not isinstance(item, str) for item in refs):
+            abort(400, description="Character references must be a list of character IDs.")
+        for character_id in refs:
+            if not db.execute("SELECT 1 FROM characters WHERE id = ? AND world_id = ? AND project_id = ?", (character_id, scene["world_id"], project_id)).fetchone():
+                abort(400, description="Panel character references must belong to this world.")
+        db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, description, dialogue, caption, art_style, mood, lighting, camera, setting, action, character_refs_json, layout, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (panel_id, project_id, scene["world_id"], scene_id, position, clean_text(body.get("description"), "Panel description", 2000), clean_text(body.get("dialogue"), "Dialogue", 2000), clean_text(body.get("caption"), "Caption", 2000), clean_text(body.get("art_style"), "Art style", 100), clean_text(body.get("mood"), "Mood", 100), clean_text(body.get("lighting"), "Lighting", 100), clean_text(body.get("camera"), "Camera", 100), clean_text(body.get("setting"), "Setting", 2000), clean_text(body.get("action"), "Action", 2000), json.dumps(list(dict.fromkeys(refs))), clean_text(body.get("layout", "Grid"), "Layout", 40) or "Grid", timestamp, timestamp))
         update_world_timestamp(db, scene["world_id"], project_id, timestamp)
         row = db.execute("SELECT * FROM panels WHERE id = ? AND project_id = ?", (panel_id, project_id)).fetchone()
     return serialize_panel(row)
@@ -1275,11 +1370,27 @@ def regenerate_panel(panel_id: str):
     if not isinstance(variant, int) or isinstance(variant, bool):
         abort(400, description="Variant must be a number.")
     refs = parse_json(panel["character_refs_json"], [])
+    characters = panel_characters(panel["world_id"], refs)
+    with connect(app.config["DATABASE"]) as db:
+        world = db.execute("SELECT art_style FROM worlds WHERE id = ? AND project_id = ?", (panel["world_id"], current_project_id())).fetchone()
+    art_style = panel["art_style"] or (world["art_style"] if world else "") or "Watercolor storybook"
     try:
-        data = render_panel_image(panel["description"], panel["art_style"], panel["mood"], panel["lighting"], panel["camera"], len(refs), variant, panel["layout"] == "Vertical Webtoon")
+        data = render_panel_image(
+            panel["description"],
+            art_style,
+            panel["mood"],
+            panel["lighting"],
+            panel["camera"],
+            len(characters),
+            variant,
+            panel["layout"] == "Vertical Webtoon",
+            characters,
+            panel["setting"],
+            panel["action"],
+        )
     except Exception:
         logger.exception("Panel illustration failed")
-        abort(500, description="The panel illustration could not be rendered.")
+        abort(500, description="The panel illustration could not be rendered from the saved character references.")
     upload_id, url = store_generated_image(data, f"panel-{panel_id}")
     with connect(app.config["DATABASE"]) as db:
         db.execute("UPDATE panels SET image_upload_id = ?, updated_at = ? WHERE id = ? AND project_id = ?", (upload_id, now(), panel_id, current_project_id()))
@@ -1301,21 +1412,40 @@ def generate_scene_panels(scene_id: str):
     layout = clean_text(body.get("layout", "Grid"), "Layout", 40) or "Grid"
     if layout not in {"Grid", "Vertical Webtoon"}:
         abort(400, description="Layout must be Grid or Vertical Webtoon.")
-    existing = _insert_panel(scene_id, {"description": "", "layout": layout})
-    created = [existing["id"]]
-    for index in range(1, count):
-        created.append(_insert_panel(scene_id, {"description": scene_panel_description(scene["content"], index, count), "layout": layout})["id"])
-    for index, panel_id in enumerate(created):
-        with connect(app.config["DATABASE"]) as db:
-            panel = db.execute("SELECT * FROM panels WHERE id = ? AND project_id = ?", (panel_id, current_project_id())).fetchone()
+    scene_detail = dict(scene)
+    world = get_world_detail(scene["world_id"])
+    characters = world.get("characters", [])
+    art_style = world.get("art_style") or "Watercolor storybook"
+
+    # Build every brief and illustration before touching panels. If a render
+    # fails, no partial or unillustrated panels are silently left behind.
+    breakdowns = [panel_breakdown(scene_detail, world, characters, index, count) for index in range(count)]
+    rendered: list[bytes] = []
+    for index, brief in enumerate(breakdowns):
+        referenced = panel_characters(scene["world_id"], brief["character_refs"])
         try:
-            data = render_panel_image(panel["description"], panel["art_style"] or scene_panel_description(scene["content"], 0, count), panel["mood"], panel["lighting"], panel["camera"], 0, index, layout == "Vertical Webtoon")
+            rendered.append(render_panel_image(
+                brief["description"],
+                art_style,
+                brief["mood"],
+                brief["lighting"],
+                brief["camera"],
+                len(referenced),
+                index,
+                layout == "Vertical Webtoon",
+                referenced,
+                brief["setting"],
+                brief["action"],
+            ))
         except Exception:
             logger.exception("Scene panel illustration failed")
-            continue
-        upload_id, _ = store_generated_image(data, f"panel-{panel_id}")
+            abort(500, description=f"Panel {index + 1} could not be illustrated from the saved scene and cast.")
+
+    upload_ids = [store_generated_image(data, f"panel-{index + 1}")[0] for index, data in enumerate(rendered)]
+    for brief, upload_id in zip(breakdowns, upload_ids):
+        panel = _insert_panel(scene_id, {**brief, "layout": layout})
         with connect(app.config["DATABASE"]) as db:
-            db.execute("UPDATE panels SET image_upload_id = ? WHERE id = ? AND project_id = ?", (upload_id, panel_id, current_project_id()))
+            db.execute("UPDATE panels SET image_upload_id = ? WHERE id = ? AND project_id = ?", (upload_id, panel["id"], current_project_id()))
     with connect(app.config["DATABASE"]) as db:
         rows = db.execute("SELECT * FROM panels WHERE scene_id = ? AND project_id = ? ORDER BY position", (scene_id, current_project_id())).fetchall()
     create_study_event_internal("comic", "generate_panels", {"scene_id": scene_id, "world_id": scene["world_id"], "count": count})
@@ -1430,6 +1560,15 @@ def export_comic_pdf(world_id: str):
                 if image_path.is_file():
                     story.append(PdfImage(str(image_path), width=6.2 * inch, height=3.6 * inch, kind="proportional"))
         story.append(Paragraph(escape(panel["description"] or "Illustration not added yet."), styles["BodyText"]))
+        details = []
+        if panel["setting"]:
+            details.append(f"Setting: {panel['setting']}")
+        if panel["action"]:
+            details.append(f"Action: {panel['action']}")
+        if panel["camera"]:
+            details.append(f"Camera: {panel['camera']}")
+        if details:
+            story.append(Paragraph(escape(" · ".join(details)), styles["BodyText"]))
         if panel["dialogue"]:
             story.append(Paragraph(f"Dialogue: {escape(panel['dialogue'])}", styles["BodyText"]))
         if panel["caption"]:

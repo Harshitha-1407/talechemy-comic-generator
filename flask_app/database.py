@@ -7,6 +7,20 @@ from typing import Iterator
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
+# Additive columns are migrated in place so existing workspaces keep their data.
+MIGRATIONS: dict[str, dict[str, str]] = {
+    "panels": {
+        "character_refs_json": "TEXT NOT NULL DEFAULT '[]'",
+        "setting": "TEXT NOT NULL DEFAULT ''",
+        "action": "TEXT NOT NULL DEFAULT ''",
+    },
+    "relationships": {
+        "direction": "TEXT NOT NULL DEFAULT 'forward'",
+        "strength": "INTEGER NOT NULL DEFAULT 3",
+        "color": "TEXT NOT NULL DEFAULT ''",
+    },
+}
+
 
 @contextmanager
 def connect(database_path: str | Path) -> Iterator[sqlite3.Connection]:
@@ -30,6 +44,8 @@ def init_database(database_path: str | Path) -> None:
     with connect(path) as connection:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
-        panel_columns = {row["name"] for row in connection.execute("PRAGMA table_info(panels)").fetchall()}
-        if "character_refs_json" not in panel_columns:
-            connection.execute("ALTER TABLE panels ADD COLUMN character_refs_json TEXT NOT NULL DEFAULT '[]'")
+        for table, columns in MIGRATIONS.items():
+            existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+            for column, definition in columns.items():
+                if column not in existing:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")

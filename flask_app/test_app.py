@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
+import database
 from database import init_database
+from illustration import render_panel
 from server import app
 
 
@@ -235,6 +238,120 @@ class TalechemyApiTests(unittest.TestCase):
         pdf = self.client.get(f"/api/worlds/{world['id']}/export/story?format=pdf")
         self.assertEqual(pdf.status_code, 200)
         self.assertEqual(pdf.mimetype, "application/pdf")
+
+    def test_additive_migrations_preserve_existing_workspace_rows(self):
+        with tempfile.TemporaryDirectory() as legacy_dir:
+            legacy_root = Path(legacy_dir)
+            legacy_schema = legacy_root / "legacy.sql"
+            schema = database.SCHEMA_PATH.read_text(encoding="utf-8")
+            for line in (
+                "    direction TEXT NOT NULL DEFAULT 'forward',\n",
+                "    strength INTEGER NOT NULL DEFAULT 3,\n",
+                "    color TEXT NOT NULL DEFAULT '',\n",
+                "    setting TEXT NOT NULL DEFAULT '',\n",
+                "    action TEXT NOT NULL DEFAULT '',\n",
+            ):
+                schema = schema.replace(line, "")
+            legacy_schema.write_text(schema, encoding="utf-8")
+            legacy_db = legacy_root / "legacy.sqlite3"
+            db = sqlite3.connect(legacy_db)
+            try:
+                db.executescript(schema)
+                db.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES ('p1', 'Legacy', 'now', 'now')")
+                db.execute("INSERT INTO worlds (id, project_id, title, created_at, updated_at) VALUES ('w1', 'p1', 'Legacy world', 'now', 'now')")
+                db.execute("INSERT INTO chapters (id, project_id, world_id, title, position, created_at, updated_at) VALUES ('c1', 'p1', 'w1', 'Chapter', 0, 'now', 'now')")
+                db.execute("INSERT INTO scenes (id, project_id, world_id, chapter_id, title, content, position, created_at, updated_at) VALUES ('s1', 'p1', 'w1', 'c1', 'Scene', 'Legacy text', 0, 'now', 'now')")
+                db.execute("INSERT INTO characters (id, project_id, world_id, name, created_at, updated_at) VALUES ('a1', 'p1', 'w1', 'Mara', 'now', 'now')")
+                db.execute("INSERT INTO characters (id, project_id, world_id, name, created_at, updated_at) VALUES ('a2', 'p1', 'w1', 'Ivo', 'now', 'now')")
+                db.execute("INSERT INTO panels (id, project_id, world_id, scene_id, position, created_at, updated_at) VALUES ('panel1', 'p1', 'w1', 's1', 0, 'now', 'now')")
+                db.execute("INSERT INTO relationships (id, project_id, world_id, from_character_id, to_character_id, created_at, updated_at) VALUES ('bond1', 'p1', 'w1', 'a1', 'a2', 'now', 'now')")
+                db.commit()
+            finally:
+                db.close()
+            original_schema = database.SCHEMA_PATH
+            database.SCHEMA_PATH = legacy_schema
+            try:
+                init_database(legacy_db)
+            finally:
+                database.SCHEMA_PATH = original_schema
+            db = sqlite3.connect(legacy_db)
+            try:
+                panel = db.execute("SELECT setting, action, character_refs_json FROM panels WHERE id = 'panel1'").fetchone()
+                relation = db.execute("SELECT direction, strength, color, progression_json FROM relationships WHERE id = 'bond1'").fetchone()
+            finally:
+                db.close()
+            self.assertEqual(tuple(panel), ("", "", "[]"))
+            self.assertEqual(tuple(relation), ("forward", 3, "", "[]"))
+
+    def test_relationship_graph_fields_and_duplicate_connections(self):
+        world = self.create_world()
+        world_id = world["id"]
+        first = self.client.post(f"/api/worlds/{world_id}/characters", json={"name": "Mara"}).get_json()
+        second = self.client.post(f"/api/worlds/{world_id}/characters", json={"name": "Ivo"}).get_json()
+        created = self.client.post(f"/api/worlds/{world_id}/relationships", json={
+            "from_character_id": first["id"],
+            "to_character_id": second["id"],
+            "relationship_type": "Mentor",
+            "direction": "forward",
+            "strength": 4,
+            "color": "#8A7AD6",
+            "notes": "Mara guides Ivo.",
+        })
+        self.assertEqual(created.status_code, 201, created.get_json())
+        bond = created.get_json()
+        self.assertEqual(bond["direction"], "forward")
+        self.assertEqual(bond["strength"], 4)
+        self.assertEqual(bond["color"], "#8A7AD6")
+        duplicate = self.client.post(f"/api/worlds/{world_id}/relationships", json={
+            "from_character_id": second["id"],
+            "to_character_id": first["id"],
+            "relationship_type": "Rival",
+        })
+        self.assertEqual(duplicate.status_code, 409)
+        updated = self.client.patch(f"/api/relationships/{bond['id']}", json={"direction": "bidirectional", "strength": 5})
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.get_json()["direction"], "bidirectional")
+        self.assertEqual(updated.get_json()["strength"], 5)
+        self.assertEqual(len(self.client.get(f"/api/worlds/{world_id}/relationships").get_json()), 1)
+
+    def test_generated_panels_keep_saved_cast_style_and_direction_fields(self):
+        world = self.create_world()
+        world_id = world["id"]
+        self.assertEqual(self.client.patch(f"/api/worlds/{world_id}", json={"art_style": "Ink & wash"}).status_code, 200)
+        scene_id = world["chapters"][0]["scenes"][0]["id"]
+        self.client.patch(f"/api/scenes/{scene_id}", json={"content": "Mara found the map. Ivo lit a lantern. They crossed the bridge."})
+        mara = self.client.post(f"/api/worlds/{world_id}/characters", json={
+            "name": "Mara",
+            "visual": {"hair_color": "Copper", "skin_tone": "Warm umber", "outfit": "Field coat"},
+        }).get_json()
+        ivo = self.client.post(f"/api/worlds/{world_id}/characters", json={
+            "name": "Ivo",
+            "visual": {"hair_color": "Silver ash", "skin_tone": "Olive", "outfit": "Travel cloak"},
+        }).get_json()
+        response = self.client.post(f"/api/scenes/{scene_id}/panels/generate", json={"count": 3})
+        self.assertEqual(response.status_code, 201, response.get_json())
+        panels = response.get_json()
+        self.assertEqual(len(panels), 3)
+        self.assertTrue(all(panel["image_url"] for panel in panels))
+        self.assertTrue(all(panel["art_style"] == "Ink & wash" for panel in panels))
+        self.assertTrue(all(panel["setting"] and panel["action"] and panel["camera"] for panel in panels))
+        self.assertTrue(any(mara["id"] in panel["character_refs"] for panel in panels))
+        self.assertTrue(any(ivo["id"] in panel["character_refs"] for panel in panels))
+        before = [panel["image_url"] for panel in panels]
+        changed = self.client.patch(f"/api/panels/{panels[0]['id']}", json={"setting": "A moonlit bridge", "action": "Mara opens the map."})
+        self.assertEqual(changed.status_code, 200)
+        self.assertEqual(changed.get_json()["setting"], "A moonlit bridge")
+        regenerated = self.client.post(f"/api/panels/{panels[0]['id']}/regenerate", json={"variant": 3})
+        self.assertEqual(regenerated.status_code, 200)
+        self.assertNotEqual(regenerated.get_json()["image_url"], before[0])
+        after = self.client.get(f"/api/scenes/{scene_id}/panels").get_json()
+        self.assertEqual([panel["image_url"] for panel in after[1:]], before[1:])
+        self.assertEqual(len(after), 3)
+
+    def test_renderer_uses_saved_character_visuals(self):
+        espresso = render_panel("Mara enters the room.", characters=[{"name": "Mara", "visual": {"hair_color": "Espresso"}}])
+        copper = render_panel("Mara enters the room.", characters=[{"name": "Mara", "visual": {"hair_color": "Copper"}}])
+        self.assertNotEqual(espresso, copper)
 
 
 if __name__ == "__main__":
