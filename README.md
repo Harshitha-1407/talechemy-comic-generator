@@ -88,10 +88,28 @@ To connect a hosted service, implement `LlmProvider` or `ImageProvider` in the c
 - Uploaded images are limited to 5 MB and PNG/JPEG/WebP.
 - Story export supports Markdown, plain text, and PDF. Comic PDF export includes saved panel illustrations, descriptions, and dialogue.
 
+## Author sign-in
+
+The Flask workspace is gated by a local author profile. Start the primary app and open `http://localhost:5000`:
+
+```bash
+python flask_app/server.py
+```
+
+New visitors land on `/login`. Try these flows:
+
+1. **Create a profile** — choose *Create profile*, enter a display name, email/handle, and a passphrase (6+ characters). The optional role and bio appear in the profile menu; the default theme follows you into the workspace. Tick *Bring in older local demo worlds* to claim pre-account projects.
+2. **Return or switch** — use *Quick switch* to fill in a saved author, then enter that password. *Continue as local demo author* opens a shared demo profile and claims all unowned legacy worlds.
+3. **Check the author name** — the home greeting, sidebar profile, and story/comic export metadata all use the signed-in display name instead of a placeholder.
+4. **Edit the profile** — open the sidebar profile menu to view/edit details, change the password, upload a PNG/JPEG/WebP avatar, or sign out. *Switch author* returns to the gateway.
+
+Accounts live in the SQLite `users` table with salted Werkzeug password hashes (no plaintext). `projects.user_id`, `projects.is_default`, and `user_id` on study/AI rows keep history with the right author; existing files are migrated in place on startup. The Flask session cookie is signed and can be made permanent with *Remember me*. Auth endpoints: `/api/auth/status`, `/profiles`, `/register`, `/login`, `/demo`, `/logout`, `/profile`, `/avatar`.
+
 ## Tests and checks
 
 ```bash
 node --check flask_app/static/app.js
+node --check flask_app/static/login.js
 python -m unittest discover -s flask_app -p 'test_*.py' -v
 python -m compileall -q services flask_app
 ```

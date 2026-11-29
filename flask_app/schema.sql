@@ -1,7 +1,22 @@
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 80),
+    email TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(email) BETWEEN 1 AND 160),
+    password_hash TEXT NOT NULL,
+    author_role TEXT NOT NULL DEFAULT 'Author',
+    bio TEXT NOT NULL DEFAULT '',
+    avatar_path TEXT NOT NULL DEFAULT '',
+    default_theme TEXT NOT NULL DEFAULT 'light' CHECK (default_theme IN ('light', 'dark')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    is_default INTEGER NOT NULL DEFAULT 0,
     name TEXT NOT NULL DEFAULT 'My Talechemy workspace',
     settings_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
@@ -161,6 +176,7 @@ CREATE TABLE IF NOT EXISTS panels (
 
 CREATE TABLE IF NOT EXISTS ai_suggestions (
     id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     world_id TEXT NOT NULL,
     scene_id TEXT,
@@ -178,6 +194,7 @@ CREATE TABLE IF NOT EXISTS ai_suggestions (
 
 CREATE TABLE IF NOT EXISTS study_events (
     id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     world_id TEXT,
     feature TEXT NOT NULL,
@@ -190,6 +207,7 @@ CREATE TABLE IF NOT EXISTS study_events (
 
 CREATE TABLE IF NOT EXISTS study_ratings (
     id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     satisfaction INTEGER NOT NULL CHECK (satisfaction BETWEEN 1 AND 5),
     creative_control INTEGER NOT NULL CHECK (creative_control BETWEEN 1 AND 5),

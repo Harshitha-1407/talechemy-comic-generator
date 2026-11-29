@@ -9,6 +9,13 @@ SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 # Additive columns are migrated in place so existing workspaces keep their data.
 MIGRATIONS: dict[str, dict[str, str]] = {
+    "projects": {
+        "user_id": "TEXT REFERENCES users(id) ON DELETE SET NULL",
+        "is_default": "INTEGER NOT NULL DEFAULT 0",
+    },
+    "ai_suggestions": {
+        "user_id": "TEXT REFERENCES users(id) ON DELETE SET NULL",
+    },
     "characters": {
         "reference_locked": "INTEGER NOT NULL DEFAULT 0",
         "portrait_path": "TEXT NOT NULL DEFAULT ''",
@@ -27,6 +34,12 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "direction": "TEXT NOT NULL DEFAULT 'forward'",
         "strength": "INTEGER NOT NULL DEFAULT 3",
         "color": "TEXT NOT NULL DEFAULT ''",
+    },
+    "study_events": {
+        "user_id": "TEXT REFERENCES users(id) ON DELETE SET NULL",
+    },
+    "study_ratings": {
+        "user_id": "TEXT REFERENCES users(id) ON DELETE SET NULL",
     },
 }
 
@@ -58,3 +71,17 @@ def init_database(database_path: str | Path) -> None:
             for column, definition in columns.items():
                 if column not in existing:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        # Older records were written before accounts existed; derive ownership
+        # from their project so study history follows the author when claimed.
+        for table in ("ai_suggestions", "study_events", "study_ratings"):
+            columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "user_id" in columns:
+                connection.execute(
+                    f"UPDATE {table} SET user_id = (SELECT user_id FROM projects WHERE projects.id = {table}.project_id) "
+                    "WHERE user_id IS NULL"
+                )
+        # Auth indexes are created after migrations so legacy tables gain the
+        # user_id column before the index is requested.
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_projects_user_default ON projects(user_id, is_default DESC, created_at ASC)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_study_events_user_created ON study_events(user_id, created_at DESC)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_study_ratings_user_created ON study_ratings(user_id, created_at DESC)")

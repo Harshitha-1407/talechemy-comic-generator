@@ -17,8 +17,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, abort, jsonify, make_response, render_template, request, send_file, send_from_directory, session, url_for
+from flask import Flask, abort, jsonify, make_response, redirect, render_template, request, send_file, send_from_directory, session, url_for
 from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
 ROOT = Path(__file__).resolve().parent
@@ -85,6 +86,10 @@ GENERATED_COMIC_DIR = ROOT.parent / "generated" / "comics"
 RELATIONSHIP_DIRECTIONS = {"forward", "backward", "bidirectional"}
 ALLOWED_STATUSES = {"Draft", "Completed", "Archived"}
 MAX_TEXT = 50000
+AVATAR_DIR = ROOT / "static" / "images" / "avatars"
+DEMO_IDENTITY = "demo@talech.my"
+DEMO_DISPLAY_NAME = "Local Demo Author"
+AUTH_IDENTITY_PATTERN = re.compile(r"^[A-Za-z0-9._%+\-@]+$")
 
 
 def now() -> str:
@@ -98,8 +103,142 @@ def new_id() -> str:
 def current_project_id() -> str:
     project_id = session.get("project_id")
     if not project_id:
-        abort(401, description="Workspace session is missing. Reload the app to start a new workspace.")
+        abort(401, description="Workspace session is missing. Sign in to open your workspace.")
+    if not app.config.get("TESTING") and not session.get("user_id"):
+        abort(401, description="Sign in to open your Talechemy workspace.")
+    with connect(app.config["DATABASE"]) as db:
+        project = db.execute("SELECT id, user_id FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if project is None:
+        session.pop("project_id", None)
+        abort(401, description="Workspace session is missing. Sign in to open your workspace.")
+    user_id = session.get("user_id")
+    if user_id and project["user_id"] and str(project["user_id"]) != str(user_id):
+        abort(403, description="This workspace belongs to another author.")
     return str(project_id)
+
+
+def current_user(required: bool = False) -> sqlite3.Row | None:
+    user_id = session.get("user_id")
+    if not user_id:
+        if required:
+            abort(401, description="Sign in to continue.")
+        return None
+    with connect(app.config["DATABASE"]) as db:
+        user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if user is None:
+        session.pop("user_id", None)
+        session.pop("project_id", None)
+        if required:
+            abort(401, description="Your author session expired. Sign in again.")
+    return user
+
+
+def avatar_url(path: str | None) -> str | None:
+    if not path:
+        return None
+    normalized = str(path).replace("\\", "/")
+    if "static/images/avatars/" in normalized:
+        return "/static/images/avatars/" + normalized.rsplit("/", 1)[-1]
+    if normalized.startswith(("/static/", "/api/")):
+        return normalized
+    return None
+
+
+def serialize_user(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "display_name": row["display_name"],
+        "email": row["email"],
+        "author_role": row["author_role"],
+        "bio": row["bio"],
+        "default_theme": row["default_theme"],
+        "avatar_path": row["avatar_path"],
+        "avatar_url": avatar_url(row["avatar_path"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def serialize_auth_state(user: sqlite3.Row | None, project_id: str | None = None, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    if user is None:
+        return {"authenticated": False, "user": None, "project": None}
+    if project_id is None:
+        project_id = session.get("project_id")
+    if settings is None and project_id:
+        with connect(app.config["DATABASE"]) as db:
+            project = db.execute("SELECT settings_json FROM projects WHERE id = ?", (project_id,)).fetchone()
+        settings = parse_json(project["settings_json"], {}) if project else {}
+    return {
+        "authenticated": True,
+        "user": serialize_user(user),
+        "project": {"id": project_id, "settings": settings or {}},
+    }
+
+
+def clean_identity(value: Any, field: str = "Email or handle") -> str:
+    identity = clean_text(value, field, 160, required=True)
+    if not AUTH_IDENTITY_PATTERN.fullmatch(identity):
+        abort(400, description=f"{field} may only contain letters, numbers, and . _ % + - @ characters.")
+    return identity
+
+
+def clean_password(value: Any, field: str = "Password") -> str:
+    password = clean_text(value, field, 200, required=True, strip=False)
+    if len(password) < 6:
+        abort(400, description=f"{field} must be at least 6 characters.")
+    return password
+
+
+def clean_remember(value: Any) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        abort(400, description="Remember me must be true or false.")
+    return value
+
+
+def claim_legacy_projects(db: sqlite3.Connection, user_id: str, preferred_project_id: str | None = None, claim_all: bool = False) -> str:
+    """Attach pre-account demo workspaces to an author instead of losing them."""
+
+    timestamp = now()
+    if preferred_project_id:
+        db.execute(
+            "UPDATE projects SET user_id = ?, is_default = 1, updated_at = ? WHERE id = ? AND user_id IS NULL",
+            (user_id, timestamp, preferred_project_id),
+        )
+    if claim_all:
+        db.execute("UPDATE projects SET user_id = ?, updated_at = ? WHERE user_id IS NULL", (user_id, timestamp))
+    project = db.execute(
+        "SELECT id FROM projects WHERE user_id = ? ORDER BY is_default DESC, created_at ASC LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    if project is None:
+        project_id = new_id()
+        db.execute(
+            "INSERT INTO projects (id, user_id, is_default, name, settings_json, created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?, ?)",
+            (project_id, user_id, "My Talechemy workspace", "{}", timestamp, timestamp),
+        )
+        return project_id
+    db.execute("UPDATE projects SET is_default = 0 WHERE user_id = ?", (user_id,))
+    db.execute("UPDATE projects SET is_default = 1 WHERE id = ?", (project["id"],))
+    return str(project["id"])
+
+
+def apply_author_defaults(db: sqlite3.Connection, project_id: str, display_name: str, default_theme: str, replace_theme: bool = False) -> dict[str, Any]:
+    project = db.execute("SELECT settings_json FROM projects WHERE id = ?", (project_id,)).fetchone()
+    settings = parse_json(project["settings_json"], {}) if project else {}
+    settings["author_name"] = display_name
+    if replace_theme or not settings.get("theme"):
+        settings["theme"] = default_theme
+    db.execute("UPDATE projects SET settings_json = ?, updated_at = ? WHERE id = ?", (json.dumps(settings, ensure_ascii=False), now(), project_id))
+    return settings
+
+
+def sign_in_session(user_id: str, project_id: str, remember: bool) -> None:
+    session.clear()
+    session["user_id"] = str(user_id)
+    session["project_id"] = str(project_id)
+    session.permanent = bool(remember)
 
 
 def json_body() -> dict[str, Any]:
@@ -384,34 +523,55 @@ def update_world_timestamp(db: sqlite3.Connection, world_id: str, project_id: st
 
 
 @app.before_request
-def ensure_workspace_session() -> None:
-    if request.path.startswith("/static/") or request.path.startswith("/assets/") or request.path == "/api/health":
-        return
-    project_id = session.get("project_id")
-    if project_id:
-        with connect(app.config["DATABASE"]) as db:
-            exists = db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone()
-        if exists:
-            return
-    if request.path not in {"/", "/api/bootstrap"}:
-        return
-    if app.config.get("TESTING"):
-        project_id = new_id()
-        timestamp = now()
-        with connect(app.config["DATABASE"]) as db:
-            db.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", (project_id, "My Talechemy workspace", timestamp, timestamp))
-    else:
-        with connect(app.config["DATABASE"]) as db:
-            existing = db.execute("SELECT id FROM projects ORDER BY created_at ASC LIMIT 1").fetchone()
-        if existing:
-            project_id = str(existing["id"])
-        else:
+def ensure_workspace_session():
+    path = request.path
+    if (
+        path.startswith("/static/")
+        or path.startswith("/assets/")
+        or path.startswith("/api/auth/")
+        or path in {"/api/health", "/login", "/favicon.ico"}
+    ):
+        return None
+
+    user_id = session.get("user_id")
+    with connect(app.config["DATABASE"]) as db:
+        if user_id:
+            user = db.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+            if user is None:
+                session.pop("user_id", None)
+                session.pop("project_id", None)
+                user_id = None
+
+        project_id = session.get("project_id")
+        project = None
+        if project_id:
+            project = db.execute("SELECT id, user_id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is not None:
+            if user_id and not project["user_id"]:
+                claim_legacy_projects(db, str(user_id), preferred_project_id=str(project["id"]))
+            elif user_id and str(project["user_id"]) != str(user_id):
+                session.pop("project_id", None)
+                project = None
+            else:
+                return None
+
+        if user_id:
+            session["project_id"] = claim_legacy_projects(db, str(user_id))
+            return None
+
+        if app.config.get("TESTING") and path in {"/", "/api/bootstrap"}:
             project_id = new_id()
             timestamp = now()
-            with connect(app.config["DATABASE"]) as db:
-                db.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", (project_id, "My Talechemy workspace", timestamp, timestamp))
-    session["project_id"] = project_id
-    session.permanent = True
+            db.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", (project_id, "My Talechemy workspace", timestamp, timestamp))
+            session["project_id"] = project_id
+            session.permanent = True
+            return None
+
+    if path == "/":
+        return redirect(url_for("login_page"))
+    if path == "/api/bootstrap":
+        abort(401, description="Sign in to load your Talechemy workspace.")
+    return None
 
 
 @app.errorhandler(HTTPException)
@@ -435,6 +595,8 @@ def add_security_headers(response):
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.path == "/login" or request.path.startswith("/api/auth/"):
+        response.headers["Cache-Control"] = "no-store"
     if request.is_secure:
         response.headers.setdefault("Strict-Transport-Security", "max-age=63072000")
     return response
@@ -460,6 +622,231 @@ def health():
     return jsonify({"ok": True, "storage": "sqlite"})
 
 
+@app.get("/login")
+def login_page():
+    if session.get("user_id"):
+        return redirect(url_for("home"))
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute("SELECT id, display_name, email, avatar_path FROM users ORDER BY display_name COLLATE NOCASE").fetchall()
+    profiles = [
+        {"id": row["id"], "display_name": row["display_name"], "email": row["email"], "avatar_url": avatar_url(row["avatar_path"])}
+        for row in rows
+    ]
+    return render_template("login.html", profiles=profiles, demo_identity=DEMO_IDENTITY)
+
+
+@app.get("/api/auth/status")
+def auth_status():
+    user = current_user()
+    if user is None:
+        return jsonify(serialize_auth_state(None))
+    project_id = session.get("project_id")
+    with connect(app.config["DATABASE"]) as db:
+        owned = None
+        if project_id:
+            owned = db.execute("SELECT id FROM projects WHERE id = ? AND user_id = ?", (project_id, user["id"])).fetchone()
+        if owned is None:
+            project_id = claim_legacy_projects(db, str(user["id"]))
+            session["project_id"] = project_id
+    return jsonify(serialize_auth_state(user, project_id))
+
+
+@app.get("/api/auth/profiles")
+def auth_profiles():
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute("SELECT id, display_name, email, avatar_path FROM users ORDER BY display_name COLLATE NOCASE").fetchall()
+    return jsonify([
+        {"id": row["id"], "display_name": row["display_name"], "email": row["email"], "avatar_url": avatar_url(row["avatar_path"])}
+        for row in rows
+    ])
+
+
+@app.post("/api/auth/register")
+def register():
+    body = json_body()
+    display_name = clean_text(body.get("display_name"), "Author / display name", 80, required=True)
+    if len(display_name) < 2:
+        abort(400, description="Author / display name must be at least 2 characters.")
+    identity = clean_identity(body.get("identity"))
+    password = clean_password(body.get("password"))
+    author_role = clean_text(body.get("author_role") or "Author", "Author role", 80) or "Author"
+    bio = clean_text(body.get("bio"), "Bio", 500)
+    default_theme = str(body.get("default_theme") or "light").lower()
+    if default_theme not in {"light", "dark"}:
+        abort(400, description="Default theme must be light or dark.")
+    remember = clean_remember(body.get("remember"))
+    import_legacy = clean_remember(body.get("import_legacy"))
+
+    timestamp = now()
+    user_id = new_id()
+    with connect(app.config["DATABASE"]) as db:
+        duplicate = db.execute("SELECT 1 FROM users WHERE email = ?", (identity,)).fetchone()
+        if duplicate:
+            abort(409, description="That email or handle is already registered. Try signing in instead.")
+        db.execute(
+            "INSERT INTO users (id, display_name, email, password_hash, author_role, bio, avatar_path, default_theme, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?)",
+            (user_id, display_name, identity, generate_password_hash(password), author_role, bio, default_theme, timestamp, timestamp),
+        )
+        project_id = claim_legacy_projects(
+            db,
+            user_id,
+            preferred_project_id=session.get("project_id"),
+            claim_all=import_legacy,
+        )
+        settings = apply_author_defaults(db, project_id, display_name, default_theme, replace_theme=True)
+        user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    sign_in_session(user_id, project_id, remember)
+    return jsonify(serialize_auth_state(user, project_id, settings)), 201
+
+
+@app.post("/api/auth/login")
+def login():
+    body = json_body()
+    identity = clean_identity(body.get("identity"))
+    password = clean_password(body.get("password"))
+    remember = clean_remember(body.get("remember"))
+    import_legacy = clean_remember(body.get("import_legacy"))
+    with connect(app.config["DATABASE"]) as db:
+        user = db.execute("SELECT * FROM users WHERE email = ?", (identity,)).fetchone()
+        if user is None or not check_password_hash(user["password_hash"], password):
+            abort(401, description="Email or handle and password do not match.")
+        user_id = str(user["id"])
+        project_id = claim_legacy_projects(
+            db,
+            user_id,
+            preferred_project_id=session.get("project_id"),
+            claim_all=import_legacy,
+        )
+        settings = apply_author_defaults(db, project_id, user["display_name"], user["default_theme"])
+        user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    sign_in_session(user_id, project_id, remember)
+    return jsonify(serialize_auth_state(user, project_id, settings))
+
+
+@app.post("/api/auth/demo")
+def demo_sign_in():
+    remember = clean_remember(json_body().get("remember"))
+    timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        user = db.execute("SELECT * FROM users WHERE email = ?", (DEMO_IDENTITY,)).fetchone()
+        if user is None:
+            user_id = new_id()
+            db.execute(
+                "INSERT INTO users (id, display_name, email, password_hash, author_role, bio, avatar_path, default_theme, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, '', 'light', ?, ?)",
+                (user_id, DEMO_DISPLAY_NAME, DEMO_IDENTITY, generate_password_hash(secrets.token_urlsafe(32)), "Storyteller & Comic Creator", "A local demo author for trying Talechemy.", timestamp, timestamp),
+            )
+        else:
+            user_id = str(user["id"])
+        project_id = claim_legacy_projects(db, user_id, preferred_project_id=session.get("project_id"), claim_all=True)
+        settings = apply_author_defaults(db, project_id, DEMO_DISPLAY_NAME, "light")
+        user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    sign_in_session(user_id, project_id, remember if remember else True)
+    return jsonify(serialize_auth_state(user, project_id, settings))
+
+
+@app.post("/api/auth/logout")
+def logout():
+    session.clear()
+    session.permanent = False
+    return jsonify({"ok": True, "authenticated": False})
+
+
+@app.patch("/api/auth/profile")
+def update_profile():
+    user = current_user(required=True)
+    body = json_body()
+    allowed = {"display_name", "email", "author_role", "bio", "default_theme", "current_password", "new_password"}
+    if not set(body).issubset(allowed):
+        abort(400, description="One or more profile fields are not supported.")
+    changes: dict[str, Any] = {}
+    display_name = None
+    default_theme = None
+    if "display_name" in body:
+        display_name = clean_text(body.get("display_name"), "Author / display name", 80, required=True)
+        if len(display_name) < 2:
+            abort(400, description="Author / display name must be at least 2 characters.")
+        changes["display_name"] = display_name
+    if "email" in body:
+        changes["email"] = clean_identity(body.get("email"))
+    if "author_role" in body:
+        changes["author_role"] = clean_text(body.get("author_role"), "Author role", 80) or "Author"
+    if "bio" in body:
+        changes["bio"] = clean_text(body.get("bio"), "Bio", 500)
+    if "default_theme" in body:
+        default_theme = str(body.get("default_theme") or "").lower()
+        if default_theme not in {"light", "dark"}:
+            abort(400, description="Default theme must be light or dark.")
+        changes["default_theme"] = default_theme
+    if "new_password" in body:
+        new_password = clean_password(body.get("new_password"), "New password")
+        current_password = clean_text(body.get("current_password"), "Current password", 200, required=True, strip=False)
+        if not check_password_hash(user["password_hash"], current_password):
+            abort(403, description="Current password is incorrect.")
+        changes["password_hash"] = generate_password_hash(new_password)
+
+    with connect(app.config["DATABASE"]) as db:
+        if "email" in changes:
+            duplicate = db.execute("SELECT 1 FROM users WHERE email = ? AND id <> ?", (changes["email"], user["id"])).fetchone()
+            if duplicate:
+                abort(409, description="That email or handle is already registered.")
+        if changes:
+            assignments = ", ".join(f"{field} = ?" for field in changes)
+            db.execute(f"UPDATE users SET {assignments}, updated_at = ? WHERE id = ?", (*changes.values(), now(), user["id"]))
+        user = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        project_id = session.get("project_id")
+        owned = db.execute("SELECT id FROM projects WHERE id = ? AND user_id = ?", (project_id, user["id"])).fetchone() if project_id else None
+        if owned is None:
+            project_id = claim_legacy_projects(db, str(user["id"]))
+            session["project_id"] = project_id
+        projects = db.execute("SELECT id FROM projects WHERE user_id = ?", (user["id"],)).fetchall()
+        settings_for_current: dict[str, Any] | None = None
+        for project in projects:
+            settings = apply_author_defaults(db, str(project["id"]), user["display_name"], user["default_theme"], replace_theme=default_theme is not None)
+            if str(project["id"]) == str(project_id):
+                settings_for_current = settings
+        if settings_for_current is None:
+            settings_for_current = apply_author_defaults(db, project_id, user["display_name"], user["default_theme"], replace_theme=default_theme is not None)
+    return jsonify({"user": serialize_user(user), "settings": settings_for_current, "project": {"id": project_id, "settings": settings_for_current}})
+
+
+@app.post("/api/auth/avatar")
+def update_avatar():
+    user = current_user(required=True)
+    image = str(json_body().get("image") or "")
+    match = re.fullmatch(r"data:image/(png|jpeg|jpg|webp);base64,(.+)", image, re.DOTALL)
+    if not match:
+        abort(400, description="Avatar must be a PNG, JPEG, or WebP data URL.")
+    try:
+        raw = base64.b64decode(match.group(2), validate=True)
+    except (binascii.Error, ValueError):
+        abort(400, description="Avatar image data is invalid.")
+    if not raw or len(raw) > 2 * 1024 * 1024:
+        abort(400, description="Avatar images must be smaller than 2 MB.")
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as opened:
+            width, height = opened.size
+            opened.verify()
+    except Exception:
+        abort(400, description="Avatar image could not be read.")
+    if max(width, height) > 1200:
+        abort(400, description="Avatar images must be 1200 pixels or smaller.")
+    extension = "png" if match.group(1) == "png" else ("jpg" if match.group(1) in {"jpeg", "jpg"} else "webp")
+    AVATAR_DIR.mkdir(parents=True, exist_ok=True)
+    filename = f"{user['id']}-{new_id()[:10]}.{extension}"
+    (AVATAR_DIR / filename).write_bytes(raw)
+    relative_path = f"flask_app/static/images/avatars/{filename}"
+    previous = user["avatar_path"]
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("UPDATE users SET avatar_path = ?, updated_at = ? WHERE id = ?", (relative_path, now(), user["id"]))
+        user = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    if previous and "static/images/avatars/" in str(previous):
+        (AVATAR_DIR / str(previous).rsplit("/", 1)[-1]).unlink(missing_ok=True)
+    return jsonify({"user": serialize_user(user), "avatar_url": avatar_url(user["avatar_path"])})
+
+
 @app.get("/api/bootstrap")
 def bootstrap():
     project_id = current_project_id()
@@ -469,7 +856,8 @@ def bootstrap():
         worlds = [world_summary(db, project_id, row) for row in rows]
     project_data = dict(project)
     project_data["settings"] = parse_json(project_data.pop("settings_json"), {})
-    return jsonify({"project": project_data, "worlds": worlds})
+    user = current_user()
+    return jsonify({"project": project_data, "worlds": worlds, "user": serialize_user(user) if user else None})
 
 
 @app.get("/api/worlds")
@@ -1265,6 +1653,8 @@ def settings():
                 value = clean_text(value, key.replace("_", " ").title(), 100)
             updated[key] = value
         db.execute("UPDATE projects SET settings_json = ?, updated_at = ? WHERE id = ?", (json.dumps(updated, ensure_ascii=False), now(), project_id))
+        if "theme" in body and session.get("user_id"):
+            db.execute("UPDATE users SET default_theme = ?, updated_at = ? WHERE id = ?", (updated["theme"], now(), session["user_id"]))
     return jsonify(updated)
 
 
@@ -1284,7 +1674,7 @@ def create_study_event():
         require_world(str(world_id))
     event_id = new_id()
     with connect(app.config["DATABASE"]) as db:
-        db.execute("INSERT INTO study_events (id, project_id, world_id, feature, action, payload_json, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (event_id, current_project_id(), world_id, feature, action, json.dumps(payload, ensure_ascii=False), duration, now()))
+        db.execute("INSERT INTO study_events (id, user_id, project_id, world_id, feature, action, payload_json, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (event_id, session.get("user_id"), current_project_id(), world_id, feature, action, json.dumps(payload, ensure_ascii=False), duration, now()))
     return jsonify({"id": event_id}), 201
 
 
@@ -1305,7 +1695,7 @@ def study_ratings():
     feedback = clean_text(body.get("feedback"), "Feedback", 2000)
     rating_id = new_id()
     with connect(app.config["DATABASE"]) as db:
-        db.execute("INSERT INTO study_ratings (id, project_id, satisfaction, creative_control, ai_helpfulness, feedback, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (rating_id, project_id, ratings["satisfaction"], ratings["creative_control"], ratings["ai_helpfulness"], feedback, now()))
+        db.execute("INSERT INTO study_ratings (id, user_id, project_id, satisfaction, creative_control, ai_helpfulness, feedback, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (rating_id, session.get("user_id"), project_id, ratings["satisfaction"], ratings["creative_control"], ratings["ai_helpfulness"], feedback, now()))
     return jsonify({"id": rating_id, **ratings}), 201
 
 
@@ -1467,7 +1857,7 @@ def create_ai_suggestions():
     suggestion_id = new_id()
     excerpt = selection or ((scene or {}).get("content") or "")[:240]
     with connect(app.config["DATABASE"]) as db:
-        db.execute("INSERT INTO ai_suggestions (id, project_id, world_id, scene_id, feature, source, original_excerpt, options_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (suggestion_id, current_project_id(), world_id, scene["id"] if scene else None, feature, "local", excerpt, json.dumps(options, ensure_ascii=False), now()))
+        db.execute("INSERT INTO ai_suggestions (id, user_id, project_id, world_id, scene_id, feature, source, original_excerpt, options_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (suggestion_id, session.get("user_id"), current_project_id(), world_id, scene["id"] if scene else None, feature, "local", excerpt, json.dumps(options, ensure_ascii=False), now()))
     create_study_event_internal("ai", "request", {"feature": feature, "world_id": world_id, "scene_id": scene["id"] if scene else None, "source": "local"}, int(body.get("duration_ms", 0) or 0))
     return jsonify({"id": suggestion_id, "feature": feature, "source": "local", "source_label": "Offline Muse · ideas grounded in your saved world", "options": [{"index": index, "text": text} for index, text in enumerate(options)], "original_excerpt": excerpt}), 201
 
@@ -1479,7 +1869,7 @@ def create_study_event_internal(feature: str, action: str, payload: dict[str, An
         abort(400, description="Duration must be a non-negative number of milliseconds.")
     event_id = new_id()
     with connect(app.config["DATABASE"]) as db:
-        db.execute("INSERT INTO study_events (id, project_id, world_id, feature, action, payload_json, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (event_id, current_project_id(), payload.get("world_id"), feature, action, json.dumps(payload, ensure_ascii=False), duration_ms, now()))
+        db.execute("INSERT INTO study_events (id, user_id, project_id, world_id, feature, action, payload_json, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (event_id, session.get("user_id"), current_project_id(), payload.get("world_id"), feature, action, json.dumps(payload, ensure_ascii=False), duration_ms, now()))
     return event_id
 
 
@@ -1657,10 +2047,22 @@ def generate_scene_panels(scene_id: str):
     return jsonify(panels), 201
 
 
+def export_author_name(settings: dict[str, Any]) -> str:
+    user = current_user()
+    return str(settings.get("author_name") or (user["display_name"] if user else ""))
+
+
 @app.get("/api/worlds/<world_id>/export/story")
 def export_story(world_id: str):
     world = get_world_detail(world_id)
-    lines = [f"# {world['title']}", f"**{world['genre']}**", "", world["description"], ""]
+    with connect(app.config["DATABASE"]) as db:
+        settings_row = db.execute("SELECT settings_json FROM projects WHERE id = ?", (current_project_id(),)).fetchone()
+    export_settings = parse_json(settings_row["settings_json"], {})
+    author = export_author_name(export_settings)
+    lines = [f"# {world['title']}", f"**{world['genre']}**", ""]
+    if author:
+        lines.extend([f"*{author}*", ""])
+    lines.extend([world["description"], ""])
     if world["first_spark"]:
         lines.extend(["## First spark", world["first_spark"], ""])
     for chapter in world["chapters"]:
@@ -1685,11 +2087,7 @@ def export_story(world_id: str):
             abort(501, description="PDF export dependency is unavailable. Install the requirements to enable PDF export.")
         from io import BytesIO
         buffer = BytesIO()
-        with connect(app.config["DATABASE"]) as db:
-            settings_row = db.execute("SELECT settings_json FROM projects WHERE id = ?", (current_project_id(),)).fetchone()
-        export_settings = parse_json(settings_row["settings_json"], {})
         page_size = LETTER if export_settings.get("page_size") == "Letter" else A4
-        author = export_settings.get("author_name", "")
         document = SimpleDocTemplate(buffer, pagesize=page_size, rightMargin=0.8 * inch, leftMargin=0.8 * inch, topMargin=0.8 * inch, bottomMargin=0.8 * inch, title=world["title"], author=author)
         styles = getSampleStyleSheet()
         story = []
@@ -1751,10 +2149,14 @@ def export_comic_pdf(world_id: str):
     with connect(app.config["DATABASE"]) as db:
         settings_row = db.execute("SELECT settings_json FROM projects WHERE id = ?", (project_id,)).fetchone()
     export_settings = parse_json(settings_row["settings_json"], {})
+    author = export_author_name(export_settings)
     page_size = LETTER if export_settings.get("page_size") == "Letter" else A4
-    document = SimpleDocTemplate(buffer, pagesize=page_size, rightMargin=0.7 * inch, leftMargin=0.7 * inch, topMargin=0.7 * inch, bottomMargin=0.7 * inch, title=f"{world['title']} — Comic Folio", author=export_settings.get("author_name", ""))
+    document = SimpleDocTemplate(buffer, pagesize=page_size, rightMargin=0.7 * inch, leftMargin=0.7 * inch, topMargin=0.7 * inch, bottomMargin=0.7 * inch, title=f"{world['title']} — Comic Folio", author=author)
     styles = getSampleStyleSheet()
-    story = [Paragraph(f"{escape(world['title'])} — Comic Folio", styles["Title"]), Spacer(1, 12)]
+    story = [Paragraph(f"{escape(world['title'])} — Comic Folio", styles["Title"])]
+    if author:
+        story.append(Paragraph(escape(author), styles["Normal"]))
+    story.append(Spacer(1, 12))
     for panel in rows:
         story.append(Paragraph(f"{escape(panel['scene_title'])} · Panel {panel['position'] + 1}", styles["Heading2"]))
         if panel["image_upload_id"]:

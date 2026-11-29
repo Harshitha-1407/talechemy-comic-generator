@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=18">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=19">
 </head>
 <body>
   <div class="app-shell" id="app-shell">
@@ -31,7 +31,14 @@
       <button class="nav-link quiet-link" data-view="settings"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></span><span>Preferences & study</span></button>
       <div class="sidebar-spacer"></div>
       <div class="sidebar-note"><span class="note-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m12 3 1.2 6.8L20 12l-6.8 1.2L12 20l-1.2-6.8L4 12l6.8-2.2z"/></svg></span><p><strong>The human is the author.</strong><br>Every suggestion stays yours to accept, edit, or leave behind.</p></div>
-      <button class="profile-row" id="profile-menu"><span class="avatar">A</span><span class="profile-copy"><strong id="profile-name">Story keeper</strong><small>Local workspace</small></span><span class="profile-dots" aria-hidden="true">···</span></button>
+      <div class="profile-menu-wrap">
+        <button class="profile-row" id="profile-menu" aria-haspopup="true" aria-expanded="false"><span class="avatar">A</span><span class="profile-copy"><strong id="profile-name">Story keeper</strong><small>Local workspace</small></span><span class="profile-dots" aria-hidden="true">···</span></button>
+        <div class="profile-popover" id="profile-popover" hidden>
+          <button class="popover-item" data-action="open-profile">View & edit profile</button>
+          <button class="popover-item" data-action="switch-profile">Switch author</button>
+          <button class="popover-item danger" data-action="sign-out">Sign out</button>
+        </div>
+      </div>
     </aside>
 
     <section class="main-column">
@@ -53,6 +60,6 @@
     <div id="modal-root"></div>
     <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
   </div>
-  <script src="{{ url_for('static', filename='app.js') }}?v=20" defer></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v=21" defer></script>
 </body>
 </html>

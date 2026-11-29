@@ -548,5 +548,169 @@ class TalechemyApiTests(unittest.TestCase):
         self.assertEqual(webtoon.get_json()["aspect_ratio"], "Webtoon")
 
 
+class TalechemyAuthTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        root = Path(self.temporary.name)
+        app.config.update(
+            TESTING=True,
+            SECRET_KEY="test-only-secret",
+            DATABASE=str(root / "test.sqlite3"),
+            UPLOAD_FOLDER=str(root / "uploads"),
+        )
+        init_database(app.config["DATABASE"])
+        self.client = app.test_client()
+
+    def tearDown(self):
+        app.config["TESTING"] = True
+        self.temporary.cleanup()
+
+    def register(self, client, identity="author@example.com", name="Mara Ellery", **extra):
+        payload = {
+            "display_name": name,
+            "identity": identity,
+            "password": "correct-horse",
+            "remember": True,
+            "default_theme": "light",
+        }
+        payload.update(extra)
+        return client.post("/api/auth/register", json=payload)
+
+    def test_register_hashes_password_and_seeds_author_defaults(self):
+        response = self.register(self.client)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        data = response.get_json()
+        self.assertEqual(data["user"]["display_name"], "Mara Ellery")
+        self.assertEqual(data["project"]["settings"]["author_name"], "Mara Ellery")
+        self.assertEqual(data["project"]["settings"]["theme"], "light")
+        with database.connect(app.config["DATABASE"]) as db:
+            row = db.execute("SELECT password_hash FROM users WHERE email = ?", ("author@example.com",)).fetchone()
+        self.assertIsNotNone(row)
+        self.assertNotEqual(row["password_hash"], "correct-horse")
+        self.assertNotIn("correct-horse", row["password_hash"])
+        bootstrap = self.client.get("/api/bootstrap").get_json()
+        self.assertEqual(bootstrap["user"]["display_name"], "Mara Ellery")
+
+    def test_registration_validation_and_login_errors(self):
+        self.assertEqual(self.register(self.client).status_code, 201)
+        duplicate = self.register(self.client, name="Someone Else")
+        self.assertEqual(duplicate.status_code, 409, duplicate.get_json())
+        short = self.register(self.client, identity="short@example.com", password="tiny")
+        self.assertEqual(short.status_code, 400, short.get_json())
+        invalid = self.register(self.client, identity="not an email!", password="long-enough")
+        self.assertEqual(invalid.status_code, 400, invalid.get_json())
+        wrong = self.client.post("/api/auth/login", json={"identity": "author@example.com", "password": "wrong-password"})
+        self.assertEqual(wrong.status_code, 401, wrong.get_json())
+        missing = self.client.post("/api/auth/login", json={"identity": "nobody@example.com", "password": "long-enough"})
+        self.assertEqual(missing.status_code, 401, missing.get_json())
+
+    def test_login_logout_status_and_quick_switch_profiles(self):
+        registered = self.register(self.client).get_json()
+        self.assertTrue(self.client.get("/api/auth/status").get_json()["authenticated"])
+        profiles = self.client.get("/api/auth/profiles").get_json()
+        self.assertEqual([profile["email"] for profile in profiles], ["author@example.com"])
+        logout = self.client.post("/api/auth/logout", json={})
+        self.assertEqual(logout.status_code, 200)
+        self.assertFalse(self.client.get("/api/auth/status").get_json()["authenticated"])
+        signed_in = self.client.post("/api/auth/login", json={"identity": "AUTHOR@example.com", "password": "correct-horse", "remember": False})
+        self.assertEqual(signed_in.status_code, 200, signed_in.get_json())
+        self.assertEqual(signed_in.get_json()["user"]["id"], registered["user"]["id"])
+        self.assertEqual(signed_in.get_json()["project"]["id"], registered["project"]["id"])
+        self.assertEqual(self.client.get("/api/auth/status").get_json()["user"]["id"], registered["user"]["id"])
+
+    def test_demo_sign_in_claims_legacy_demo_worlds(self):
+        legacy = self.client.get("/api/bootstrap").get_json()["project"]["id"]
+        world = self.client.post("/api/worlds", json={"title": "Legacy Local World", "genre": "Fantasy"}).get_json()
+        demo = self.client.post("/api/auth/demo", json={"remember": True})
+        self.assertEqual(demo.status_code, 200, demo.get_json())
+        data = demo.get_json()
+        self.assertEqual(data["user"]["display_name"], "Local Demo Author")
+        self.assertEqual(data["project"]["id"], legacy)
+        self.assertEqual(self.client.get("/api/bootstrap").get_json()["worlds"][0]["id"], world["id"])
+        with database.connect(app.config["DATABASE"]) as db:
+            row = db.execute("SELECT password_hash FROM users WHERE email = ?", ("demo@talech.my",)).fetchone()
+        self.assertIsNotNone(row)
+        self.assertNotEqual(row["password_hash"], "")
+        self.assertTrue(self.client.post("/api/auth/demo", json={}).get_json()["authenticated"])
+
+    def test_profile_update_password_change_and_avatar(self):
+        registered = self.register(self.client).get_json()
+        updated = self.client.patch("/api/auth/profile", json={
+            "display_name": "Ivo of the Atlas",
+            "email": "ivo@example.com",
+            "author_role": "Inkkeeper",
+            "bio": "Maps, moonlight, and margins.",
+            "default_theme": "dark",
+        })
+        self.assertEqual(updated.status_code, 200, updated.get_json())
+        data = updated.get_json()
+        self.assertEqual(data["user"]["display_name"], "Ivo of the Atlas")
+        self.assertEqual(data["user"]["bio"], "Maps, moonlight, and margins.")
+        self.assertEqual(data["settings"]["author_name"], "Ivo of the Atlas")
+        self.assertEqual(data["settings"]["theme"], "dark")
+        self.assertEqual(self.client.get("/api/bootstrap").get_json()["project"]["settings"]["author_name"], "Ivo of the Atlas")
+
+        rejected = self.client.patch("/api/auth/profile", json={"current_password": "nope", "new_password": "new-passphrase"})
+        self.assertEqual(rejected.status_code, 403, rejected.get_json())
+        changed = self.client.patch("/api/auth/profile", json={"current_password": "correct-horse", "new_password": "new-passphrase"})
+        self.assertEqual(changed.status_code, 200, changed.get_json())
+        self.assertEqual(self.client.post("/api/auth/logout", json={}).status_code, 200)
+        signed_in = self.client.post("/api/auth/login", json={"identity": "ivo@example.com", "password": "new-passphrase"})
+        self.assertEqual(signed_in.status_code, 200, signed_in.get_json())
+        self.assertEqual(signed_in.get_json()["user"]["id"], registered["user"]["id"])
+
+        image = Image.new("RGB", (48, 48), (224, 215, 255))
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        avatar = self.client.post("/api/auth/avatar", json={"image": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")})
+        self.assertEqual(avatar.status_code, 200, avatar.get_json())
+        avatar_url = avatar.get_json()["avatar_url"]
+        self.assertTrue(avatar_url.startswith("/static/images/avatars/"))
+        avatar_path = Path(__file__).resolve().parent / "static" / "images" / "avatars" / avatar_url.rsplit("/", 1)[-1]
+        try:
+            self.assertEqual(self.client.get("/api/bootstrap").get_json()["user"]["avatar_url"], avatar_url)
+            avatar_response = self.client.get(avatar_url)
+            self.assertEqual(avatar_response.status_code, 200)
+            avatar_response.close()
+            invalid = self.client.post("/api/auth/avatar", json={"image": "data:text/plain;base64,eA=="})
+            self.assertEqual(invalid.status_code, 400, invalid.get_json())
+        finally:
+            avatar_path.unlink(missing_ok=True)
+
+    def test_project_ownership_isolated_between_authors(self):
+        client_a = app.test_client()
+        legacy_a = client_a.get("/api/bootstrap").get_json()["project"]["id"]
+        world = client_a.post("/api/worlds", json={"title": "Mara's World", "genre": "Fantasy"}).get_json()
+        first = self.register(client_a, identity="mara@example.com", name="Mara")
+        self.assertEqual(first.get_json()["project"]["id"], legacy_a)
+
+        client_b = app.test_client()
+        client_b.get("/api/bootstrap")
+        second = self.register(client_b, identity="ivo@example.com", name="Ivo", import_legacy=False)
+        self.assertEqual(second.status_code, 201, second.get_json())
+        self.assertEqual(client_b.get("/api/bootstrap").get_json()["worlds"], [])
+        self.assertEqual(client_b.get(f"/api/worlds/{world['id']}").status_code, 404)
+        with client_b.session_transaction() as author_b:
+            author_b["project_id"] = legacy_a
+        recovered = client_b.get("/api/bootstrap")
+        self.assertEqual(recovered.status_code, 200, recovered.get_json())
+        self.assertNotEqual(recovered.get_json()["project"]["id"], legacy_a)
+        self.assertEqual(recovered.get_json()["worlds"], [])
+
+    def test_unauthenticated_visitor_is_sent_to_login(self):
+        previous = app.config["TESTING"]
+        app.config["TESTING"] = False
+        try:
+            visitor = app.test_client()
+            root = visitor.get("/")
+            self.assertEqual(root.status_code, 302)
+            self.assertEqual(root.headers["Location"], "/login")
+            self.assertEqual(visitor.get("/login").status_code, 200)
+            self.assertEqual(visitor.get("/api/bootstrap").status_code, 401)
+            self.assertEqual(visitor.get("/api/settings").status_code, 401)
+        finally:
+            app.config["TESTING"] = previous
+
+
 if __name__ == "__main__":
     unittest.main()

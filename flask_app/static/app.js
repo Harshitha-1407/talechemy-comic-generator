@@ -3,7 +3,7 @@ const shell = document.getElementById('app-shell')
 const modalRoot = document.getElementById('modal-root')
 const drawerRoot = document.getElementById('drawer-root')
 const toastRoot = document.getElementById('toast-root')
-const state = { project: null, worlds: [], world: null, view: 'home', sceneId: null, characterId: null, panelId: null, panels: [], settings: {}, filter: 'All', sort: 'Recent', search: '', selectedExcerpt: '', museTool: 'Brainstorm', theme: 'light', saveTimer: null, saveRequest: null, notificationsOpen: false, fullScreen: false, insightData: null, ai: null, viewStartedAt: Date.now(), undoStack: [], redoStack: [], historySceneId: null, lastEditorValue: '', collapsedChapters: new Set(), relationshipView: 'dossiers', graphNodes: {}, graphLayoutKey: '', graphZoom: 1, graphPan: { x: 0, y: 0 }, graphSelected: null, graphFilterType: 'All', graphStrength: 1, graphSearch: '', graphHover: null, graphLinkMode: false, graphLinkFrom: null, graphDrag: null, graphPanDrag: null, graphSuppressClick: false, panelsLoading: false, panelsError: '', panelBusy: {}, panelDraftCount: 4 }
+const state = { project: null, user: null, worlds: [], world: null, view: 'home', sceneId: null, characterId: null, panelId: null, panels: [], settings: {}, filter: 'All', sort: 'Recent', search: '', selectedExcerpt: '', museTool: 'Brainstorm', theme: 'light', saveTimer: null, saveRequest: null, notificationsOpen: false, fullScreen: false, insightData: null, ai: null, viewStartedAt: Date.now(), undoStack: [], redoStack: [], historySceneId: null, lastEditorValue: '', collapsedChapters: new Set(), relationshipView: 'dossiers', graphNodes: {}, graphLayoutKey: '', graphZoom: 1, graphPan: { x: 0, y: 0 }, graphSelected: null, graphFilterType: 'All', graphStrength: 1, graphSearch: '', graphHover: null, graphLinkMode: false, graphLinkFrom: null, graphDrag: null, graphPanDrag: null, graphSuppressClick: false, panelsLoading: false, panelsError: '', panelBusy: {}, panelDraftCount: 4 }
 let coverPreviewUrl = null
 const navigationNames = { home: 'My worlds', world: 'World overview', characters: 'The Cast', manuscript: 'Manuscript', muse: 'The Muse', comic: 'Comic studio', insights: 'Insights & folio', inspiration: 'Inspiration shelf', settings: 'Preferences & study' }
 
@@ -61,7 +61,10 @@ async function api(path, options = {}) {
   const body = contentType.includes('application/json') ? await response.json() : await response.text()
   if (!response.ok) {
     if (isMutation) setSaveState('failed', 'Save failed')
-    throw new Error(body && typeof body === 'object' ? body.error || 'Request failed.' : body || 'Request failed.')
+    const error = new Error(body && typeof body === 'object' ? body.error || 'Request failed.' : body || 'Request failed.')
+    error.status = response.status
+    if (response.status === 401 && !path.startsWith('/api/auth/')) window.location.assign('/login')
+    throw error
   }
   if (isMutation) setSaveState('saved', 'Saved')
   return body
@@ -79,12 +82,13 @@ async function loadWorkspace() {
   try {
     const data = await api('/api/bootstrap')
     state.project = data.project
+    state.user = data.user || null
     state.settings = data.project.settings || {}
     state.worlds = data.worlds || []
-    state.theme = state.settings.theme || (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+    state.theme = state.settings.theme || state.user?.default_theme || (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
     applyTheme()
     document.getElementById('workspace-name').textContent = data.project.name || 'My workspace'
-    document.getElementById('profile-name').textContent = state.settings.author_name || 'Story keeper'
+    updateProfileChrome()
     document.getElementById('world-count').textContent = String(state.worlds.length)
     const recentCount = state.worlds.filter((world) => Date.now() - new Date(world.updated_at || 0).getTime() < 86400000).length
     const badge = document.getElementById('notification-count')
@@ -95,13 +99,34 @@ async function loadWorkspace() {
     setSaveState('saved', 'Saved')
     render()
   } catch (error) {
+    if (error.status === 401) {
+      window.location.assign('/login')
+      return
+    }
     screen.innerHTML = `<div class="empty-state"><span class="empty-icon">!</span><h3>We couldn’t open this workspace.</h3><p>${escapeHtml(error.message)}</p><button class="primary-button" data-action="reload">Try again</button></div>`
     setSaveState('failed', 'Load failed')
   }
 }
 
+function authorName() {
+  return state.user?.display_name || state.settings.author_name || 'Story keeper'
+}
+
+function updateProfileChrome() {
+  const name = authorName()
+  const nameNode = document.getElementById('profile-name')
+  if (nameNode) nameNode.textContent = name
+  const avatar = document.querySelector('.profile-row .avatar')
+  if (avatar) {
+    avatar.innerHTML = state.user?.avatar_url ? `<img src="${escapeHtml(state.user.avatar_url)}" alt="">` : escapeHtml(name.charAt(0).toUpperCase() || 'A')
+  }
+  const subtitle = document.querySelector('.profile-row .profile-copy small')
+  if (subtitle) subtitle.textContent = state.user?.author_role || 'Local workspace'
+}
+
 function applyTheme() {
   shell.classList.toggle('theme-dark', state.theme === 'dark')
+  localStorage.setItem('talechemy-theme', state.theme)
   shell.classList.toggle('sidebar-collapsed', state.settings.sidebar_collapsed === true)
   document.querySelectorAll('.sidebar .nav-link').forEach((item) => { item.title = state.settings.sidebar_collapsed === true ? item.textContent.trim() : '' })
   const sidebarToggle = document.getElementById('sidebar-toggle')
@@ -135,7 +160,7 @@ function render() {
   document.getElementById('breadcrumb-current').textContent = navigationNames[state.view] || 'Workspace'
   document.querySelectorAll('[data-view]').forEach((button) => button.classList.toggle('active', button.dataset.view === state.view))
   document.getElementById('world-count').textContent = String(state.worlds.length)
-  document.getElementById('profile-name').textContent = state.settings.author_name || 'Story keeper'
+  updateProfileChrome()
   shell.classList.toggle('editor-focus', state.fullScreen)
   if (state.view === 'home') return renderHome()
   if (state.view === 'world') return renderWorldOverview()
@@ -162,7 +187,7 @@ function renderHome() {
   const current = state.world
   const lastScene = current?.chapters.flatMap((chapter) => chapter.scenes).find((scene) => scene.id === current.last_scene_id)
   screen.innerHTML = `
-    <div class="welcome-row"><div><div class="eyebrow"><span class="eyebrow-line"></span>${escapeHtml(today.toUpperCase())}</div><h1 class="page-title">${greeting()}, story keeper.</h1><p class="page-subtitle">Your next favorite story is just a few words away.</p></div><button class="primary-button" data-action="create-world">+ Create a world</button></div>
+    <div class="welcome-row"><div><div class="eyebrow"><span class="eyebrow-line"></span>${escapeHtml(today.toUpperCase())}</div><h1 class="page-title">${greeting()}, ${escapeHtml(authorName())}.</h1><p class="page-subtitle">Your next favorite story is just a few words away.</p></div><button class="primary-button" data-action="create-world">+ Create a world</button></div>
     ${current ? `<section class="continue-card"><img class="continue-cover" src="${current.cover_url || '/assets/whispering-woods.png'}" alt="Cover art for ${escapeHtml(current.title)}"><div class="continue-overlay"></div><div class="continue-copy"><span class="continue-label">* &nbsp; PICK UP WHERE YOU LEFT OFF</span><h2>${escapeHtml(current.title)}</h2><p>${escapeHtml(current.description || current.first_spark || 'A new story is just beginning to unfold.')}</p><div class="continue-meta"><span>Chapter ${current.last_chapter_number || 1} of ${current.chapter_count}</span><span>Scene ${current.last_scene_number || 1} of ${current.last_scene_count || 1}</span><span>${Number(current.word_count).toLocaleString()} words</span><span>Edited ${escapeHtml(prettyDate(current.last_edited))}</span></div><div class="continue-actions"><button class="primary-button" data-action="continue">Continue writing ></button><button class="secondary-button" data-action="open-world" data-id="${current.id}">World overview</button></div></div><span class="progress-pill">${lastScene ? `Last scene · ${escapeHtml(lastScene.title)}` : 'First page is waiting'}</span></section>` : ''}
     <section class="collection-section"><div class="section-heading"><div><div class="section-kicker">T &nbsp; YOUR COLLECTION</div><h2>Your worlds <span class="nav-count">${state.worlds.length}</span></h2></div><button class="text-button section-action" data-action="show-all">View all ></button></div>
     <div class="toolbar"><div class="filter-row">${['All','Draft','Completed','Archived'].map((item) => `<button class="filter-button ${state.filter === item ? 'selected' : ''}" data-filter="${item}">${item}${item === 'All' ? ` (${state.worlds.length})` : ''}</button>`).join('')}</div><div class="toolbar-tools"><label><span class="sr-only">Search worlds</span><input class="search-input" id="world-search" type="search" placeholder="Find a world…" value="${escapeHtml(state.search)}"></label><label><span class="sr-only">Sort worlds</span><select class="select-input" id="world-sort"><option value="Recent" ${state.sort === 'Recent' ? 'selected' : ''}>Recently edited</option><option value="Created" ${state.sort === 'Created' ? 'selected' : ''}>Created date</option><option value="Title" ${state.sort === 'Title' ? 'selected' : ''}>Title A–Z</option></select></label></div></div>
@@ -1011,6 +1036,99 @@ function setWorkspaceInert(inert) {
   document.querySelector('.main-column').inert = inert
 }
 
+function toggleProfileMenu(open) {
+  const popover = document.getElementById('profile-popover')
+  const button = document.getElementById('profile-menu')
+  if (!popover || !button) return
+  popover.hidden = !open
+  button.setAttribute('aria-expanded', String(open))
+}
+
+function avatarMarkup(size = '') {
+  const url = state.user?.avatar_url
+  const initial = escapeHtml(authorName().charAt(0).toUpperCase() || 'A')
+  return url ? `<img src="${escapeHtml(url)}" alt="">` : initial
+}
+
+function openProfileModal() {
+  const user = state.user
+  if (!user) {
+    notify('Sign in again to edit your author profile.', 'error')
+    return window.location.assign('/login')
+  }
+  setWorkspaceInert(true)
+  modalRoot.innerHTML = `<div class="modal-backdrop" data-close-backdrop><section class="modal-card profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title"><div class="modal-head"><h2 id="profile-title">Your author profile</h2><button class="icon-button" data-action="close-modal" aria-label="Close dialog">x</button></div><p class="page-subtitle">Your name appears in greetings, exports, and this workspace. Only you can see these details.</p><div class="profile-avatar-row"><span class="profile-avatar-large" id="profile-avatar-preview">${avatarMarkup()}</span><div><label class="field"><span>Profile image · optional</span><input id="profile-avatar-input" type="file" accept="image/png,image/jpeg,image/webp"></label><small>PNG, JPEG, or WebP up to 2 MB.</small></div></div><form class="modal-form" id="profile-form" novalidate><label class="field"><span>Author / display name</span><input id="profile-display-name" value="${escapeHtml(user.display_name || '')}" required maxlength="80" autofocus></label><label class="field"><span>Email or handle</span><input id="profile-email" value="${escapeHtml(user.email || '')}" required maxlength="160"></label><label class="field"><span>Author role</span><input id="profile-role" value="${escapeHtml(user.author_role || '')}" maxlength="80" placeholder="Storyteller & Comic Creator"></label><label class="field"><span>Short bio</span><textarea id="profile-bio" rows="3" maxlength="500" placeholder="A line about the stories you tell">${escapeHtml(user.bio || '')}</textarea></label><label class="field"><span>Default theme</span><select id="profile-theme"><option value="light" ${user.default_theme === 'dark' ? '' : 'selected'}>Light · Cream</option><option value="dark" ${user.default_theme === 'dark' ? 'selected' : ''}>Dark · Midnight</option></select></label><div class="form-grid"><label class="field"><span>New password · optional</span><input id="profile-new-password" type="password" autocomplete="new-password" minlength="6" maxlength="200" placeholder="At least 6 characters"></label><label class="field"><span>Current password</span><input id="profile-current-password" type="password" autocomplete="current-password" maxlength="200" placeholder="Required to change password"></label></div><div class="modal-footer"><button class="secondary-button" type="button" data-action="close-modal">Cancel</button><button class="primary-button" type="submit" data-action="save-profile">Save profile</button></div></form></section></div>`
+  modalRoot.querySelector('#profile-avatar-input')?.addEventListener('change', (event) => uploadProfileAvatar(event.currentTarget))
+  modalRoot.querySelector('#profile-form')?.addEventListener('submit', (event) => {
+    event.preventDefault()
+    saveProfile()
+  })
+  modalRoot.querySelector('#profile-display-name')?.focus()
+}
+
+async function uploadProfileAvatar(input) {
+  const file = input.files?.[0]
+  if (!file) return
+  if (file.size > 2 * 1024 * 1024) {
+    notify('Avatar images must be smaller than 2 MB.', 'error')
+    input.value = ''
+    return
+  }
+  const reader = new FileReader()
+  reader.onload = async () => {
+    try {
+      const data = await api('/api/auth/avatar', { method: 'POST', body: JSON.stringify({ image: String(reader.result) }) })
+      state.user = data.user
+      updateProfileChrome()
+      const preview = document.getElementById('profile-avatar-preview')
+      if (preview) preview.innerHTML = avatarMarkup()
+      notify('Profile image updated.')
+    } catch (error) { notify(error.message, 'error') }
+  }
+  reader.onerror = () => notify('That image could not be read.', 'error')
+  reader.readAsDataURL(file)
+}
+
+async function saveProfile() {
+  const displayName = document.getElementById('profile-display-name')?.value.trim() || ''
+  const email = document.getElementById('profile-email')?.value.trim() || ''
+  const newPassword = document.getElementById('profile-new-password')?.value || ''
+  const currentPassword = document.getElementById('profile-current-password')?.value || ''
+  if (displayName.length < 2) return notify('Enter an author name with at least 2 characters.', 'error')
+  if (!email) return notify('Enter an email or handle.', 'error')
+  if (newPassword && newPassword.length < 6) return notify('Use a new password with at least 6 characters.', 'error')
+  if (newPassword && !currentPassword) return notify('Enter your current password to change it.', 'error')
+  const payload = {
+    display_name: displayName,
+    email,
+    author_role: document.getElementById('profile-role')?.value.trim() || 'Author',
+    bio: document.getElementById('profile-bio')?.value.trim() || '',
+    default_theme: document.getElementById('profile-theme')?.value || 'light',
+  }
+  if (newPassword) {
+    payload.new_password = newPassword
+    payload.current_password = currentPassword
+  }
+  try {
+    const data = await api('/api/auth/profile', { method: 'PATCH', body: JSON.stringify(payload) })
+    state.user = data.user
+    state.settings = data.settings || data.project?.settings || {}
+    state.theme = state.settings.theme || data.user.default_theme || 'light'
+    applyTheme()
+    updateProfileChrome()
+    modalRoot.innerHTML = ''
+    setWorkspaceInert(false)
+    render()
+    notify('Author profile saved.')
+  } catch (error) { notify(error.message, 'error') }
+}
+
+async function signOut() {
+  try { await api('/api/auth/logout', { method: 'POST', body: '{}' }) }
+  catch (error) { console.warn('Sign-out request failed', error.message) }
+  window.location.assign('/login')
+}
+
 function openWorldCreate(prefill = {}, existing = null) {
   if (coverPreviewUrl) URL.revokeObjectURL(coverPreviewUrl)
   coverPreviewUrl = null
@@ -1468,7 +1586,7 @@ async function handleSettingsSave() {
     state.settings = await api('/api/settings', { method:'PUT', body: JSON.stringify(payload) })
     state.theme = state.settings.theme || 'light'
     applyTheme()
-    document.getElementById('profile-name').textContent = state.settings.author_name || 'Story keeper'
+    updateProfileChrome()
     notify('Preferences saved.')
   } catch (error) { notify(error.message, 'error') }
 }
@@ -1487,6 +1605,9 @@ async function actionClick(button) {
   if (action === 'edit-world') return openWorldCreate({}, state.world)
   if (action === 'close-modal') { modalRoot.innerHTML = ''; setWorkspaceInert(false); return }
   if (action === 'close-drawer') { drawerRoot.innerHTML = ''; setWorkspaceInert(false); return }
+  if (action === 'open-profile') return openProfileModal()
+  if (action === 'save-profile') return saveProfile()
+  if (action === 'sign-out' || action === 'switch-profile') return signOut()
   if (action === 'reload') return loadWorkspace()
   if (action === 'show-all' || action === 'clear-filters') { state.filter='All'; state.search=''; return render() }
   if (action === 'continue') { state.view='manuscript'; state.sceneId=state.world?.last_scene_id || state.sceneId; return render() }
@@ -1935,14 +2056,28 @@ document.getElementById('mobile-menu').addEventListener('click', (event) => {
   if(open)shell.classList.remove('sidebar-collapsed')
   event.currentTarget.setAttribute('aria-expanded',String(open))
 })
-document.getElementById('profile-menu').addEventListener('click', () => navigate('settings'))
+const profileMenuButton = document.getElementById('profile-menu')
+const profilePopover = document.getElementById('profile-popover')
+profileMenuButton.addEventListener('click', (event) => {
+  event.stopPropagation()
+  toggleProfileMenu(profilePopover.hidden)
+})
+profilePopover.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-action]')
+  if (!button) return
+  toggleProfileMenu(false)
+  await actionClick(button)
+})
+document.addEventListener('click', (event) => {
+  if (!event.target.closest('.profile-menu-wrap')) toggleProfileMenu(false)
+})
 
 document.addEventListener('click', (event) => {
   if (!event.target.closest('.world-card')) document.querySelectorAll('.world-card.menu-open').forEach((card) => card.classList.remove('menu-open'))
 })
 
 document.addEventListener('keydown', (event) => {
-  if(event.key==='Escape'){modalRoot.innerHTML='';drawerRoot.innerHTML='';setWorkspaceInert(false);document.getElementById('sidebar').classList.remove('open')}
+  if(event.key==='Escape'){modalRoot.innerHTML='';drawerRoot.innerHTML='';setWorkspaceInert(false);toggleProfileMenu(false);document.getElementById('sidebar').classList.remove('open')}
   if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'&&state.view==='manuscript'){event.preventDefault();saveScene()}
 })
 
