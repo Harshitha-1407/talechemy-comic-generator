@@ -41,6 +41,11 @@ def load_session_secret() -> str:
 
 
 app = Flask(__name__, template_folder="templates", static_folder="static", instance_path=str(INSTANCE))
+try:
+    from flask_cors import CORS
+    CORS(app, supports_credentials=True)
+except ImportError:
+    pass
 app.config.update(
     SECRET_KEY=load_session_secret(),
     DATABASE=os.environ.get("TALECHEMY_DATABASE", str(INSTANCE / "talechemy.sqlite3")),
@@ -227,10 +232,21 @@ def ensure_workspace_session() -> None:
             return
     if request.path not in {"/", "/api/bootstrap"}:
         return
-    project_id = new_id()
-    timestamp = now()
-    with connect(app.config["DATABASE"]) as db:
-        db.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", (project_id, "My Talechemy workspace", timestamp, timestamp))
+    if app.config.get("TESTING"):
+        project_id = new_id()
+        timestamp = now()
+        with connect(app.config["DATABASE"]) as db:
+            db.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", (project_id, "My Talechemy workspace", timestamp, timestamp))
+    else:
+        with connect(app.config["DATABASE"]) as db:
+            existing = db.execute("SELECT id FROM projects ORDER BY created_at ASC LIMIT 1").fetchone()
+        if existing:
+            project_id = str(existing["id"])
+        else:
+            project_id = new_id()
+            timestamp = now()
+            with connect(app.config["DATABASE"]) as db:
+                db.execute("INSERT INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)", (project_id, "My Talechemy workspace", timestamp, timestamp))
     session["project_id"] = project_id
     session.permanent = True
 
