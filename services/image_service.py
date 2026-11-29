@@ -97,6 +97,18 @@ PALETTES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _style_name(value: str) -> str:
+    """Resolve a UI art-style label to a supported palette name."""
+
+    text = str(value or "").strip().lower()
+    if text in PALETTES:
+        return text
+    for name in PALETTES:
+        if name in text or text in name:
+            return name
+    return "watercolor storybook"
+
+
 FONT_CANDIDATES = (
     "C:/Windows/Fonts/arial.ttf",
     "C:/Windows/Fonts/segoeui.ttf",
@@ -212,75 +224,133 @@ def _draw_face(
     art_style: str,
     mood: str,
     lighting: str,
+    camera: str = "Portrait",
+    variant: int = 0,
 ) -> Image.Image:
     draw = ImageDraw.Draw(image)
     width, height = image.size
-    cx, cy = width // 2, height // 2 + 20
+    camera_text = camera.lower()
+    expression = str(visual.get("expression", "")).lower()
+    face_shape = str(visual.get("facial_detail", "")).lower()
+    accessories = str(visual.get("accessories", "")).lower()
+    eye_shape = str(visual.get("eye_shape", "")).lower()
+    center_y = height // 2 + 30
     head = min(width, height) // 4
-    palette = PALETTES.get(art_style.strip().lower(), PALETTES["watercolor storybook"])
+    if "close" in camera_text or "portrait" in camera_text:
+        head = int(head * 1.16)
+        center_y += 20
+    elif "low" in camera_text:
+        head = int(head * 0.94)
+        center_y += 45
+    cx, cy = width // 2, center_y
+    palette = PALETTES.get(_style_name(art_style), PALETTES["watercolor storybook"])
     skin = _named_color(visual.get("skin_tone"), SKIN_TONES, "#D8A982")
     hair = _named_color(visual.get("hair_color"), HAIR_COLORS, "#744A35")
     eyes = _named_color(visual.get("eye_color"), EYE_COLORS, "#6B4A35")
-
-    # Shoulders and neck.
     outfit = _named_color(visual.get("outfit"), OUTFIT_COLORS, palette[4])
+    ink = _mix(palette[4], "#1A1B26", 0.25)
+
+    # Quiet background motifs keep each character portrait distinct.
+    rng = random.Random(_seed_for("portrait-motifs", {"visual": visual, "variant": variant, "camera": camera}))
+    for index in range(9):
+        mx = rng.randrange(40, width - 40)
+        my = rng.randrange(40, height - 180)
+        radius = rng.randrange(12, 38)
+        fill = _mix(palette[rng.randrange(1, 4)], palette[0], 0.35)
+        draw.ellipse((mx - radius, my - radius, mx + radius, my + radius), fill=fill)
+    if "moon" in lighting.lower() or "gloomy" in mood.lower():
+        draw.ellipse((width - 160, 72, width - 80, 152), fill=_mix(palette[1], "#FFFFFF", 0.45))
+
+    # Hair mass and shoulders sit behind the face.
+    _hair_shape(draw, visual.get("hairstyle", ""), visual.get("hair_length", ""), hair, cx, cy, head)
     draw.ellipse((cx - head * 2, cy + head, cx + head * 2, cy + head * 3), fill=_mix(outfit, palette[1], 0.25))
     draw.rectangle((cx - head // 3, cy + head - 30, cx + head // 3, cy + head + 60), fill=skin)
-    _hair_shape(draw, visual.get("hairstyle", ""), visual.get("hair_length", ""), hair, cx, cy, head)
+    draw.polygon(
+        [(cx - head // 2, cy + head - 6), (cx, cy + head + 46), (cx + head // 2, cy + head - 6)],
+        fill=_mix(outfit, "#FFFFFF", 0.16),
+    )
+    if "scarf" in visual.get("outfit", "").lower() or "cloak" in visual.get("outfit", "").lower():
+        draw.arc((cx - head, cy + head - 10, cx + head, cy + head + 110), 10, 170, fill=_mix(outfit, palette[2], 0.45), width=18)
 
-    # Face.
-    draw.ellipse((cx - head, cy - head, cx + head, cy + head), fill=skin)
-    draw.ellipse((cx - head, cy - head, cx + head, cy + head), outline=_mix(skin, palette[4], 0.35), width=3)
+    # Face and ears.
+    draw.ellipse((cx - head, cy - head, cx + head, cy + head), fill=skin, outline=_mix(skin, ink, 0.3), width=3)
+    draw.ellipse((cx - head - 14, cy - 18, cx - head + 18, cy + 38), fill=skin)
+    draw.ellipse((cx + head - 18, cy - 18, cx + head + 14, cy + 38), fill=skin)
 
-    # Eyes.
+    # Eyes shaped by the saved eye option.
     eye_y = cy - head // 5
-    eye_width = 27 if "wide" in visual.get("eye_shape", "").lower() else 22
+    eye_width = 29 if "wide" in eye_shape else 23
     for side in (-1, 1):
         ex = cx + side * head // 2
-        draw.ellipse((ex - eye_width, eye_y - 14, ex + eye_width, eye_y + 14), fill="#FFFFFF")
-        draw.ellipse((ex - 11, eye_y - 10, ex + 11, eye_y + 10), fill=eyes)
-        draw.ellipse((ex - 4, eye_y - 6, ex + 4, eye_y + 6), fill="#25232A")
-        if "sharp" in visual.get("eye_shape", "").lower():
-            draw.line((ex - eye_width, eye_y - 12, ex + eye_width, eye_y - 12), fill=palette[4], width=4)
+        draw.ellipse((ex - eye_width, eye_y - 15, ex + eye_width, eye_y + 15), fill="#FFFFFF", outline=ink, width=2)
+        draw.ellipse((ex - 12, eye_y - 11, ex + 12, eye_y + 11), fill=eyes)
+        draw.ellipse((ex - 4, eye_y - 7, ex + 4, eye_y + 7), fill="#25232A")
+        draw.ellipse((ex - 5, eye_y - 7, ex - 1, eye_y - 3), fill="#FFFFFF")
+        if "sharp" in eye_shape or "hooded" in eye_shape:
+            draw.line((ex - eye_width, eye_y - 12, ex + eye_width, eye_y - 13), fill=hair, width=5)
 
-    # Brows, nose, mouth.
-    expression = visual.get("expression", "").lower()
-    brow_y = eye_y - 32
+    brow_y = eye_y - 34
     for side in (-1, 1):
         ex = cx + side * head // 2
-        if "stern" in expression or "determined" in expression:
-            draw.line((ex - 26, brow_y + 8, ex + 24, brow_y - 6), fill=hair, width=6)
+        if "stern" in expression or "resolute" in expression or "determined" in expression:
+            draw.line((ex - 28, brow_y + 9, ex + 26, brow_y - 7), fill=hair, width=6)
+        elif "melanch" in expression or "sad" in expression:
+            draw.line((ex - 26, brow_y - 4, ex + 24, brow_y + 10), fill=hair, width=5)
         else:
-            draw.arc((ex - 28, brow_y - 6, ex + 28, brow_y + 16), 200, 340, fill=hair, width=5)
-    draw.line((cx, eye_y + 12, cx - 6, eye_y + head // 3), fill=_mix(skin, palette[4], 0.35), width=3)
+            draw.arc((ex - 28, brow_y - 8, ex + 28, brow_y + 16), 200, 340, fill=hair, width=5)
+    draw.line((cx, eye_y + 13, cx - 7, eye_y + head // 3), fill=_mix(skin, ink, 0.35), width=3)
+
     if "smile" in expression or "warm" in expression or "joy" in expression:
         draw.arc((cx - 30, cy + head // 3, cx + 30, cy + head // 2), 15, 165, fill="#9C5960", width=5)
-    elif "sad" in expression or "weep" in expression:
+    elif "sad" in expression or "weep" in expression or "melanch" in expression:
         draw.arc((cx - 30, cy + head // 2, cx + 30, cy + head // 3), 200, 340, fill="#9C5960", width=5)
     else:
         draw.line((cx - 24, cy + head // 2, cx + 24, cy + head // 2), fill="#9C5960", width=4)
 
-    if "scar" in visual.get("facial_detail", "").lower():
+    if "scar" in face_shape:
         draw.line((cx + head // 2 + 18, eye_y + 8, cx + head // 2 + 32, eye_y + 45), fill="#B77B72", width=3)
-    if "freckle" in visual.get("facial_detail", "").lower():
+    if "freckle" in face_shape:
         for dx, dy in ((-40, 26), (-28, 34), (32, 26), (44, 34)):
             draw.ellipse((cx + dx, cy + dy, cx + dx + 4, cy + dy + 4), fill="#A06F5C")
-    if "glasses" in visual.get("accessories", ""):
+    if "beauty" in face_shape:
+        draw.ellipse((cx + head // 2 + 18, cy + head // 4, cx + head // 2 + 24, cy + head // 4 + 6), fill="#5C3F3A")
+
+    if "glasses" in accessories:
         for side in (-1, 1):
             ex = cx + side * head // 2
-            draw.ellipse((ex - 36, eye_y - 22, ex + 36, eye_y + 22), outline=palette[4], width=4)
-        draw.line((cx - head // 2 + 36, eye_y, cx + head // 2 - 36, eye_y), fill=palette[4], width=4)
+            draw.ellipse((ex - 38, eye_y - 23, ex + 38, eye_y + 23), outline=ink, width=4)
+        draw.line((cx - head // 2 + 38, eye_y, cx + head // 2 - 38, eye_y), fill=ink, width=4)
+    if "compass" in accessories:
+        ax, ay = cx - head // 2 - 26, cy + head + 58
+        draw.ellipse((ax - 20, ay - 20, ax + 20, ay + 20), fill="#D8B26B", outline="#7B6135", width=3)
+        draw.line((ax, ay - 12, ax + 7, ay + 8), fill="#9B4F45", width=4)
+    if "locket" in accessories:
+        draw.line((cx, cy + head + 34, cx, cy + head + 78), fill="#C8A85D", width=3)
+        draw.ellipse((cx - 14, cy + head + 74, cx + 14, cy + head + 102), fill="#E6C37A", outline="#8A6D3F", width=3)
+    if "star" in accessories:
+        sx, sy = cx + head // 2 + 28, cy + head + 18
+        draw.polygon([(sx, sy - 16), (sx + 5, sy - 4), (sx + 18, sy - 4), (sx + 8, sy + 5), (sx + 12, sy + 18), (sx, sy + 9), (sx - 12, sy + 18), (sx - 8, sy + 5), (sx - 18, sy - 4), (sx - 5, sy - 4)], fill="#E6C37A")
 
-    # Mood and lighting overlays.
-    if "gloomy" in mood.lower() or "melanch" in mood.lower():
-        overlay = Image.new("RGBA", image.size, (40, 38, 65, 45))
-        image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
-    if "warm" in lighting.lower() or "golden" in lighting.lower():
-        overlay = Image.new("RGBA", image.size, (255, 190, 120, 38))
-        image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+    # Front hair framing keeps the selected hairstyle visible over the face.
+    front = str(visual.get("hairstyle", "")).lower()
+    draw.arc((cx - head, cy - head - 14, cx + head, cy + head // 2), 195, 345, fill=hair, width=22)
+    if "braid" in front:
+        for index in range(4):
+            by = cy + head + index * 42
+            draw.ellipse((cx + head - 34, by, cx + head + 34, by + 48), fill=hair, outline=_mix(hair, "#FFFFFF", 0.18), width=2)
+    if "ponytail" in front:
+        draw.ellipse((cx + head - 10, cy - head - 20, cx + head + 78, cy + head + 86), fill=hair)
+    if "curl" in front or "wave" in front:
+        for offset in (-72, 72):
+            draw.ellipse((cx + offset - 28, cy - head + 18, cx + offset + 28, cy + head // 2), fill=hair)
+
+    # Mood and lighting overlays are applied last so they read as art direction.
+    if "gloomy" in mood.lower() or "melanch" in mood.lower() or "tense" in mood.lower():
+        image = Image.alpha_composite(image.convert("RGBA"), Image.new("RGBA", image.size, (40, 38, 65, 42))).convert("RGB")
+    if "warm" in lighting.lower() or "golden" in lighting.lower() or "candle" in lighting.lower():
+        image = Image.alpha_composite(image.convert("RGBA"), Image.new("RGBA", image.size, (255, 190, 120, 36))).convert("RGB")
     if "cool" in lighting.lower() or "moon" in lighting.lower():
-        overlay = Image.new("RGBA", image.size, (150, 200, 255, 38))
-        image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+        image = Image.alpha_composite(image.convert("RGBA"), Image.new("RGBA", image.size, (150, 200, 255, 36))).convert("RGB")
     return image
 
 
@@ -303,6 +373,8 @@ class MockImageProvider:
             str(request.get("art_style") or "Watercolor storybook"),
             str(request.get("mood") or ""),
             str(request.get("lighting") or ""),
+            str(request.get("camera") or "Portrait"),
+            int(request.get("variant") or 0),
         )
 
     def render_panel(self, request: dict[str, Any]) -> bytes:
@@ -320,6 +392,8 @@ class MockImageProvider:
             str(request.get("action") or ""),
             int(request.get("panel_number") or 1),
             int(request.get("total_panels") or 1),
+            str(request.get("dialogue") or ""),
+            str(request.get("caption") or ""),
         )
 
 
@@ -330,24 +404,85 @@ def render_portrait_png(
     art_style: str = "Watercolor storybook",
     mood: str = "",
     lighting: str = "",
+    camera: str = "Portrait",
+    variant: int = 0,
 ) -> bytes:
     request = {
         "visual": visual or {}, "name": name, "role": role, "art_style": art_style,
-        "mood": mood, "lighting": lighting,
+        "mood": mood, "lighting": lighting, "camera": camera, "variant": variant,
     }
     rng = random.Random(_seed_for("portrait", request))
-    palette = PALETTES.get(str(art_style).strip().lower(), PALETTES["watercolor storybook"])
+    palette_name = _style_name(str(art_style))
+    palette = PALETTES.get(palette_name, PALETTES["watercolor storybook"])
     image = _paper(rng, (720, 900), palette)
-    image = _draw_face(image, _visual(visual), str(art_style), str(mood), str(lighting))
+    image = _draw_face(image, _visual(visual), str(art_style), str(mood), str(lighting), str(camera), int(variant or 0))
+    v = _visual(visual)
     subtitle = " | ".join(
         part for part in (
-            _visual(visual).get("hairstyle", ""),
-            _visual(visual).get("eyes", ""),
-            _visual(visual).get("outfit", ""),
+            v.get("hairstyle", ""),
+            v.get("eye_color", ""),
+            v.get("outfit", ""),
+            v.get("expression", ""),
+            v.get("art_style", "") or str(art_style),
         ) if part
-    )[:100] or "Local character draft"
-    _footer(image, str(name or "Character"), subtitle or str(role or "Local character draft"))
+    )[:110] or (str(role) if role else "Local character draft")
+    _footer(image, str(name or "Character"), subtitle)
     return _png_bytes(image)
+
+
+def _draw_action_motifs(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    size: tuple[int, int],
+    horizon: int,
+    palette: tuple[str, ...],
+    rng: random.Random,
+) -> None:
+    """Add recognizable scene details from the panel's saved action notes."""
+
+    width, height = size
+    words = text.lower()
+    accent = _mix(palette[4], palette[2], 0.35)
+    if any(word in words for word in ("lantern", "candle", "lamp", "light")):
+        lx, ly = int(width * 0.78), horizon - 150
+        draw.line((lx, 0, lx, ly - 28), fill=_mix(palette[4], "#000000", 0.1), width=5)
+        draw.ellipse((lx - 28, ly - 28, lx + 28, ly + 34), fill=_mix(palette[2], "#FFFFFF", 0.25), outline=accent, width=4)
+        draw.rectangle((lx - 18, ly - 6, lx + 18, ly + 22), fill=_mix(palette[2], "#FFE7A8", 0.55))
+    if any(word in words for word in ("map", "scroll", "letter", "page", "book")):
+        mx, my = int(width * 0.22), horizon - 108
+        draw.rounded_rectangle((mx - 62, my - 42, mx + 62, my + 48), radius=8, fill=_mix(palette[0], palette[2], 0.28), outline=accent, width=3)
+        for offset in (-18, 0, 18):
+            draw.line((mx - 42, my + offset, mx + 42, my + offset), fill=_mix(palette[4], palette[0], 0.45), width=2)
+        draw.ellipse((mx + 22, my - 20, mx + 36, my - 6), fill="#B45C57")
+    if any(word in words for word in ("door", "gate", "arch", "threshold")):
+        dx = int(width * 0.5)
+        draw.rounded_rectangle((dx - 70, horizon - 210, dx + 70, horizon), radius=70, fill=_mix(palette[4], palette[1], 0.35), outline=accent, width=5)
+        draw.ellipse((dx + 38, horizon - 110, dx + 52, horizon - 96), fill="#E6C37A")
+    if any(word in words for word in ("forest", "tree", "wood", "branch")):
+        for index in range(3):
+            tx = int((index + 1) * width / 4) + rng.randrange(-30, 30)
+            draw.rectangle((tx - 12, horizon - 190, tx + 12, horizon), fill=_mix(palette[4], palette[1], 0.25))
+            draw.ellipse((tx - 72, horizon - 280, tx + 72, horizon - 120), fill=_mix(palette[3], palette[4], 0.18))
+    if any(word in words for word in ("rain", "storm", "snow")):
+        for index in range(48):
+            rx, ry = rng.randrange(width), rng.randrange(max(1, horizon - 40))
+            if "snow" in words:
+                draw.ellipse((rx, ry, rx + 4, ry + 4), fill=_mix(palette[1], "#FFFFFF", 0.55))
+            else:
+                draw.line((rx, ry, rx - 12, ry + 30), fill=_mix(palette[1], "#FFFFFF", 0.35), width=2)
+    if any(word in words for word in ("sea", "river", "water", "lake", "wave")):
+        for index in range(4):
+            wy = horizon - 18 + index * 18
+            draw.arc((width // 2 - 180, wy - 28, width // 2 + 180, wy + 28), 190, 350, fill=_mix(palette[3], "#FFFFFF", 0.35), width=4)
+    if any(word in words for word in ("star", "night", "moon", "sky")):
+        draw.ellipse((width - 190, 50, width - 110, 130), fill=_mix(palette[1], "#FFFFFF", 0.5))
+        for index in range(12):
+            sx, sy = rng.randrange(30, width - 30), rng.randrange(24, max(25, horizon - 60))
+            draw.ellipse((sx, sy, sx + 4, sy + 4), fill=_mix(palette[1], "#FFFFFF", 0.4))
+    if any(word in words for word in ("sword", "blade", "fight", "strike")):
+        sx, sy = int(width * 0.28), horizon - 170
+        draw.line((sx - 60, sy + 90, sx + 90, sy - 90), fill=_mix(palette[4], "#FFFFFF", 0.25), width=12)
+        draw.line((sx - 76, sy + 74, sx - 40, sy + 110), fill=accent, width=10)
 
 
 def render_panel_png(
@@ -364,21 +499,24 @@ def render_panel_png(
     action: str = "",
     panel_number: int = 1,
     total_panels: int = 1,
+    dialogue: str = "",
+    caption: str = "",
 ) -> bytes:
     request = {
         "description": description, "art_style": art_style, "mood": mood,
         "lighting": lighting, "camera": camera, "character_count": character_count,
         "variant": variant, "webtoon": webtoon, "characters": characters or [],
         "setting": setting, "action": action, "panel_number": panel_number,
-        "total_panels": total_panels,
+        "total_panels": total_panels, "dialogue": dialogue, "caption": caption,
     }
     rng = random.Random(_seed_for("panel", request))
     size = (720, 1080) if webtoon else (960, 640)
-    palette_name = str(art_style or "").strip().lower()
+    palette_name = _style_name(str(art_style))
     palette = PALETTES.get(palette_name, PALETTES["watercolor storybook"])
     image = _paper(rng, size, palette)
     draw = ImageDraw.Draw(image)
     width, height = size
+    ink = _mix(palette[4], "#1A1B26", 0.18)
 
     # Camera-aware framing guides and horizon.
     camera_text = camera.lower()
@@ -401,6 +539,9 @@ def render_panel_png(
         draw.rounded_rectangle((x - w // 2, top, x + w // 2, horizon), radius=12, fill=_mix(palette[4], palette[1], 0.35 + rng.random() * 0.25))
         draw.ellipse((x - 16, top - 26, x + 16, top + 8), fill=_mix(palette[4], palette[2], 0.35))
 
+    # Action words become visible story details instead of empty scenery.
+    _draw_action_motifs(draw, f"{description} {setting} {action}", size, horizon, palette, rng)
+
     # Characters as readable silhouettes; hair/eye colors come from profiles.
     cast = characters or []
     count = max(1, min(6, character_count or len(cast) or 1))
@@ -413,11 +554,21 @@ def render_panel_png(
         outfit = _named_color(visual.get("outfit"), OUTFIT_COLORS, palette[4])
         x = spacing * (index + 1)
         scale = 1.0 if "wide" not in camera_text else 0.82
-        head_r = int(30 * scale)
-        y = horizon - 44
-        draw.ellipse((x - head_r, y - head_r * 2, x + head_r, y), fill=skin)
-        draw.ellipse((x - head_r - 6, y - head_r * 2 - 8, x + head_r + 6, y - head_r), fill=hair)
-        draw.rounded_rectangle((x - head_r - 14, y, x + head_r + 14, y + 112), radius=18, fill=outfit)
+        head_r = int(32 * scale)
+        y = horizon - 48
+        long_hair = any(word in str(visual.get("hair_length", "")).lower() for word in ("long", "waist", "flowing", "braid"))
+        if long_hair:
+            draw.ellipse((x - head_r - 12, y - head_r * 2 - 8, x + head_r + 12, y + 92), fill=hair)
+        draw.ellipse((x - head_r, y - head_r * 2, x + head_r, y), fill=skin, outline=ink, width=2)
+        draw.ellipse((x - head_r - 7, y - head_r * 2 - 10, x + head_r + 7, y - head_r), fill=hair)
+        eye = _named_color(visual.get("eye_color"), EYE_COLORS, "#6B4A35")
+        for side in (-1, 1):
+            ex = x + side * head_r // 2
+            draw.ellipse((ex - 5, y - head_r, ex + 5, y - head_r + 10), fill="#FFFFFF")
+            draw.ellipse((ex - 3, y - head_r + 2, ex + 3, y - head_r + 8), fill=eye)
+        draw.rounded_rectangle((x - head_r - 15, y, x + head_r + 15, y + 116), radius=18, fill=outfit, outline=ink, width=2)
+        if "cloak" in str(visual.get("outfit", "")).lower() or "robe" in str(visual.get("outfit", "")).lower():
+            draw.polygon([(x - head_r - 15, y + 12), (x, y + 60), (x + head_r + 15, y + 12)], fill=_mix(outfit, "#FFFFFF", 0.2))
 
     # Mood/lighting tint and panel-number badge.
     mood_text = mood.lower()
@@ -430,13 +581,9 @@ def render_panel_png(
         ImageDraw.Draw(glow).ellipse((width - 220, -120, width + 120, 260), fill=(255, 196, 124, 110))
         image = Image.alpha_composite(image.convert("RGBA"), glow.filter(ImageFilter.GaussianBlur(45))).convert("RGB")
     draw = ImageDraw.Draw(image)
-    badge = f"PANEL {panel_number} / {total_panels}"
-    draw.rounded_rectangle((width - 220, 22, width - 22, 70), radius=18, fill=(253, 252, 240))
-    draw.text((width - 200, 34), badge[:30], fill="#3D3B50", font=_font(18))
-    caption = _compact_text(setting or description or action, 86)
-    if caption:
-        draw.rounded_rectangle((22, height - 82, width - 22, height - 22), radius=18, fill=(253, 252, 240))
-        draw.text((42, height - 66), caption, fill="#3D3B50", font=_font(18))
+    badge = f"PANEL {panel_number:02d} / {total_panels:02d}"
+    draw.rounded_rectangle((width - 220, 22, width - 22, 70), radius=18, fill=_mix(palette[0], "#FFFFFF", 0.6), outline=ink, width=2)
+    draw.text((width - 204, 34), badge[:30], fill="#3D3B50", font=_font(18))
     return _png_bytes(image)
 
 
@@ -452,15 +599,16 @@ def _png_bytes(image: Image.Image) -> bytes:
     return stream.getvalue()
 
 
-def portrait_filename(name: str, visual: dict[str, str] | None, variant: int = 0) -> str:
-    key = "|".join([name, str(visual or {}), str(variant)])
+def portrait_filename(name: str, visual: dict[str, str] | None, variant: int = 0, signature: str = "") -> str:
+    key = "|".join([name, str(sorted((visual or {}).items())), str(variant), signature])
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
     slug = re.sub(r"[^a-z0-9]+", "-", str(name).lower()).strip("-")[:32] or "character"
     return f"{slug}-portrait-{digest}.png"
 
 
-def panel_filename(scene_id: str, panel_number: int, variant: int = 0, webtoon: bool = False) -> str:
-    digest = hashlib.sha256(f"{scene_id}:{panel_number}:{variant}:{webtoon}".encode("utf-8")).hexdigest()[:10]
+def panel_filename(scene_id: str, panel_number: int, variant: int = 0, webtoon: bool = False, signature: str = "") -> str:
+    key = f"{scene_id}:{panel_number}:{variant}:{webtoon}:{signature}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
     kind = "webtoon" if webtoon else "panel"
     return f"{kind}-{panel_number:02d}-{digest}.png"
 
@@ -473,7 +621,10 @@ def save_portrait(folder: str | Path, name: str, visual: dict[str, str] | None, 
     provider = get_image_provider()
     payload = {"name": name, "visual": visual or {}, **kwargs}
     data = provider.render_portrait(payload)
-    filename = portrait_filename(name, visual, int(kwargs.get("variant") or 0))
+    signature = "|".join(
+        f"{key}={kwargs.get(key, '')}" for key in ("art_style", "mood", "lighting", "camera")
+    )
+    filename = portrait_filename(name, visual, int(kwargs.get("variant") or 0), signature)
     (directory / filename).write_bytes(data)
     return filename, data
 
@@ -485,11 +636,17 @@ def save_panel(folder: str | Path, scene_id: str, panel_number: int, request: di
     directory.mkdir(parents=True, exist_ok=True)
     provider = get_image_provider()
     data = provider.render_panel(request)
+    signature = "|".join(
+        f"{key}={request.get(key, '')}" for key in sorted(
+            ("description", "art_style", "mood", "lighting", "camera", "setting", "action", "dialogue", "caption", "characters")
+        )
+    )
     filename = panel_filename(
         scene_id,
         panel_number,
         int(request.get("variant") or 0),
         bool(request.get("webtoon")),
+        signature,
     )
     (directory / filename).write_bytes(data)
     return filename, data

@@ -210,11 +210,12 @@ function renderCharacters() {
   const tabs = `<div class="studio-tabs" role="tablist" aria-label="Character studio sections"><button class="studio-tab ${mapMode ? '' : 'active'}" role="tab" aria-selected="${!mapMode}" data-action="character-tab" data-view-mode="dossiers">Character dossiers</button><button class="studio-tab ${mapMode ? 'active' : ''}" role="tab" aria-selected="${mapMode}" data-action="character-tab" data-view-mode="map">Relationship map</button></div>`
   screen.innerHTML = `<div class="section-head"><div><span class="section-kicker">THE CAST · ${escapeHtml(state.world.title.toUpperCase())}</span><h1>Every story has a heartbeat.</h1><p>Looks, notes, and bonds stay tied to this world’s saved characters.</p></div><div class="inline-actions"><button class="secondary-button" data-action="new-relationship">+ Add relationship</button><button class="primary-button" data-action="new-character">+ Add character</button></div></div>${tabs}${mapMode ? renderRelationshipGraph() : renderCharacterDossiers(characters, active)}`
   if (mapMode) bindGraphInteractions()
+  else if (active) bindPortraitCanvas(active.id, document.getElementById('character-form'))
 }
 
 function renderCharacterDossiers(characters, active) {
   const relations = state.world.relationships || []
-  return `<div class="character-layout"><aside class="panel character-list"><div class="section-kicker">${characters.length} CHARACTER${characters.length === 1 ? '' : 'S'}</div><label class="field" style="margin:10px 0"><span>Search cast</span><input id="character-search" placeholder="Find a character…"></label>${characters.length ? characters.map((character) => `<button class="character-row ${active?.id === character.id ? 'active' : ''}" data-action="select-character" data-id="${character.id}"><span class="character-avatar">${character.portrait_url ? `<img src="${escapeHtml(character.portrait_url)}" alt="">` : escapeHtml(character.name.slice(0, 1).toUpperCase())}</span><span class="character-row-copy"><strong>${escapeHtml(character.name)}</strong><small>${escapeHtml(character.role || 'Role not set')}</small></span></button>`).join('') : `<div class="empty-state"><span class="empty-icon">C</span><h3>Your cast starts here</h3><p>Add a character and keep their details and layered visual reference close at hand.</p><button class="primary-button" data-action="new-character">Add character</button></div>`}</aside>${active ? `<article class="panel character-editor"><div class="section-heading"><div><div class="section-kicker">CHARACTER DOSSIER</div><h2>${escapeHtml(active.name)}</h2></div><div class="inline-actions"><button class="secondary-button" data-action="suggest-character" data-id="${active.id}">Ask the Muse</button><button class="danger-button" data-action="delete-character" data-id="${active.id}">Delete</button></div></div><form id="character-form" data-id="${active.id}"><div class="form-grid">${characterField('name', 'Name', active.name, true)}${characterField('role', 'Role', active.role)}${characterField('age', 'Age (optional)', active.age ?? '', false, 'number')}${characterField('appearance', 'Appearance', active.appearance, false, 'textarea')}${characterField('personality', 'Personality', active.personality, false, 'textarea')}${characterField('background', 'Background', active.background, false, 'textarea')}${characterField('motivation', 'Motivation', active.motivation, false, 'textarea')}${characterField('strengths', 'Strengths', active.strengths, false, 'textarea')}${characterField('weaknesses', 'Weaknesses', active.weaknesses, false, 'textarea')}${characterField('goals', 'Goals', active.goals, false, 'textarea')}${characterField('secrets', 'Secrets', active.secrets, false, 'textarea')}<label class="field"><span>Portrait image · optional reference</span><input name="portrait" type="file" accept="image/png,image/jpeg,image/webp"></label></div><div class="visual-studio"><div class="visual-preview-pane">${characterPortraitPreview(active)}</div><div class="visual-controls"><div class="visual-title">LAYERED LOOK · UPDATES AS YOU CHOOSE</div><div class="visual-grid">${visualSelect('hairstyle', 'Hairstyle', active.visual?.hairstyle, VISUAL_OPTIONS.hairstyle)}${visualSelect('hair_length', 'Hair length', active.visual?.hair_length, VISUAL_OPTIONS.hair_length)}${visualSelect('hair_color', 'Hair color', active.visual?.hair_color, VISUAL_OPTIONS.hair_color.map((option) => option.name))}${visualSelect('eye_shape', 'Eye shape', active.visual?.eye_shape, VISUAL_OPTIONS.eye_shape)}${visualSelect('eye_color', 'Eye color', active.visual?.eye_color, VISUAL_OPTIONS.eye_color.map((option) => option.name))}${visualSelect('skin_tone', 'Skin tone', active.visual?.skin_tone, VISUAL_OPTIONS.skin_tone.map((option) => option.name))}${visualSelect('facial_detail', 'Facial detail', active.visual?.facial_detail, VISUAL_OPTIONS.facial_detail)}${visualSelect('expression', 'Expression', active.visual?.expression, VISUAL_OPTIONS.expression)}${visualSelect('outfit', 'Signature outfit', active.visual?.outfit, VISUAL_OPTIONS.outfit)}${visualSelect('art_style', 'Art style', active.visual?.art_style, [state.world.art_style, ...VISUAL_OPTIONS.art_style])}${visualSelect('mood', 'Portrait mood', active.visual?.mood, VISUAL_OPTIONS.mood)}${visualSelect('lighting', 'Lighting', active.visual?.lighting, VISUAL_OPTIONS.lighting)}${visualSelect('camera', 'Camera', active.visual?.camera, ['Portrait', 'Front-facing', 'Three-quarter', 'Low angle'])}${visualChecks(active.visual?.accessories)}</div><div class="visual-actions"><button class="secondary-button" type="button" data-action="reset-visual">Reset to default look</button><button class="secondary-button" type="button" data-action="reload-visual">Reload saved look</button><button class="secondary-button" type="button" data-action="generate-portrait" data-id="${active.id}" ${active.reference_locked ? 'disabled title="Unlock the reference first"' : ''}>Generate local portrait</button><button class="secondary-button" type="button" data-action="draw-portrait" data-id="${active.id}" ${active.reference_locked ? 'disabled title="Unlock the reference first"' : ''}>Draw on canvas</button><button class="secondary-button ${active.reference_locked ? 'locked-button' : ''}" type="button" data-action="toggle-reference-lock" data-id="${active.id}">${active.reference_locked ? 'Unlock reference' : 'Lock reference'}</button></div><p class="visual-note">${active.reference_locked ? 'Reference locked for this project. Unlock it to change the saved look or regenerate the portrait.' : 'This preview is drawn from the selected layers. Saved looks also guide the local comic illustrations, and portraits are rendered as real PNG files on this device.'}</p></div></div><div class="form-actions"><span class="muted" id="character-save-hint"></span><button class="primary-button" type="submit">Save character</button></div></form></article>` : ''}<section class="panel bond-summary"><div class="section-heading"><div><div class="section-kicker">BOND WEB</div><h3>${relations.length} saved relationship${relations.length === 1 ? '' : 's'}</h3></div><button class="text-button" data-action="character-tab" data-view-mode="map">Open relationship map ></button></div><p class="muted">${relations.length ? 'Relationships are drawn from this world’s saved cast. Drag, zoom, and edit them in the map.' : 'No bonds yet. Add two characters, then connect them in the relationship map.'}</p></section></div>`
+  return `<div class="character-layout"><aside class="panel character-list"><div class="section-kicker">${characters.length} CHARACTER${characters.length === 1 ? '' : 'S'}</div><label class="field" style="margin:10px 0"><span>Search cast</span><input id="character-search" placeholder="Find a character…"></label>${characters.length ? characters.map((character) => `<button class="character-row ${active?.id === character.id ? 'active' : ''}" data-action="select-character" data-id="${character.id}"><span class="character-avatar">${character.portrait_url ? `<img src="${escapeHtml(character.portrait_url)}" alt="">` : escapeHtml(character.name.slice(0, 1).toUpperCase())}</span><span class="character-row-copy"><strong>${escapeHtml(character.name)}</strong><small>${escapeHtml(character.role || 'Role not set')}</small></span></button>`).join('') : `<div class="empty-state"><span class="empty-icon">C</span><h3>Your cast starts here</h3><p>Add a character and keep their details and layered visual reference close at hand.</p><button class="primary-button" data-action="new-character">Add character</button></div>`}</aside>${active ? `<article class="panel character-editor"><div class="section-heading"><div><div class="section-kicker">CHARACTER DOSSIER</div><h2>${escapeHtml(active.name)}</h2></div><div class="inline-actions"><button class="secondary-button" data-action="suggest-character" data-id="${active.id}">Ask the Muse</button><button class="danger-button" data-action="delete-character" data-id="${active.id}">Delete</button></div></div><form id="character-form" data-id="${active.id}"><div class="form-grid">${characterField('name', 'Name', active.name, true)}${characterField('role', 'Role', active.role)}${characterField('age', 'Age (optional)', active.age ?? '', false, 'number')}${characterField('appearance', 'Appearance', active.appearance, false, 'textarea')}${characterField('personality', 'Personality', active.personality, false, 'textarea')}${characterField('background', 'Background', active.background, false, 'textarea')}${characterField('motivation', 'Motivation', active.motivation, false, 'textarea')}${characterField('strengths', 'Strengths', active.strengths, false, 'textarea')}${characterField('weaknesses', 'Weaknesses', active.weaknesses, false, 'textarea')}${characterField('goals', 'Goals', active.goals, false, 'textarea')}${characterField('secrets', 'Secrets', active.secrets, false, 'textarea')}<label class="field"><span>Portrait image · optional reference</span><input name="portrait" type="file" accept="image/png,image/jpeg,image/webp"></label></div><div class="visual-studio"><div class="visual-preview-pane">${characterPortraitPreview(active)}</div><div class="visual-controls"><div class="visual-title">LAYERED LOOK · UPDATES AS YOU CHOOSE</div><div class="visual-grid">${visualSelect('hairstyle', 'Hairstyle', active.visual?.hairstyle, VISUAL_OPTIONS.hairstyle)}${visualSelect('hair_length', 'Hair length', active.visual?.hair_length, VISUAL_OPTIONS.hair_length)}${visualSelect('hair_color', 'Hair color', active.visual?.hair_color, VISUAL_OPTIONS.hair_color.map((option) => option.name))}${visualSelect('eye_shape', 'Eye shape', active.visual?.eye_shape, VISUAL_OPTIONS.eye_shape)}${visualSelect('eye_color', 'Eye color', active.visual?.eye_color, VISUAL_OPTIONS.eye_color.map((option) => option.name))}${visualSelect('skin_tone', 'Skin tone', active.visual?.skin_tone, VISUAL_OPTIONS.skin_tone.map((option) => option.name))}${visualSelect('facial_detail', 'Facial detail', active.visual?.facial_detail, VISUAL_OPTIONS.facial_detail)}${visualSelect('expression', 'Expression', active.visual?.expression, VISUAL_OPTIONS.expression)}${visualSelect('outfit', 'Signature outfit', active.visual?.outfit, VISUAL_OPTIONS.outfit)}${visualSelect('art_style', 'Art style', active.visual?.art_style, [state.world.art_style, ...VISUAL_OPTIONS.art_style])}${visualSelect('mood', 'Portrait mood', active.visual?.mood, VISUAL_OPTIONS.mood)}${visualSelect('lighting', 'Lighting', active.visual?.lighting, VISUAL_OPTIONS.lighting)}${visualSelect('camera', 'Camera', active.visual?.camera, ['Portrait', 'Front-facing', 'Three-quarter', 'Low angle'])}${visualChecks(active.visual?.accessories)}</div><div class="visual-actions"><button class="secondary-button" type="button" data-action="reset-visual">Reset to default look</button><button class="secondary-button" type="button" data-action="reload-visual">Reload saved look</button><button class="secondary-button" type="button" data-action="generate-portrait" data-id="${active.id}" ${active.reference_locked ? 'disabled title="Unlock the reference first"' : ''}>Generate local portrait</button><button class="secondary-button" type="button" data-action="draw-portrait" data-id="${active.id}" ${active.reference_locked ? 'disabled title="Unlock the reference first"' : ''}>Draw on canvas</button><button class="secondary-button ${active.reference_locked ? 'locked-button' : ''}" type="button" data-action="toggle-reference-lock" data-id="${active.id}">${active.reference_locked ? 'Unlock reference' : 'Lock reference'}</button></div><p class="visual-note">${active.reference_locked ? 'Reference locked for this project. Unlock it to change the saved look or regenerate the portrait.' : 'This preview is drawn from the selected layers. Saved looks also guide the local comic illustrations, and portraits are rendered as real PNG files on this device.'}</p></div></div>${active ? sketchMarkup(active) : ''}<div class="form-actions"><span class="muted" id="character-save-hint"></span><button class="primary-button" type="submit">Save character</button></div></form></article>` : ''}<section class="panel bond-summary"><div class="section-heading"><div><div class="section-kicker">BOND WEB</div><h3>${relations.length} saved relationship${relations.length === 1 ? '' : 's'}</h3></div><button class="text-button" data-action="character-tab" data-view-mode="map">Open relationship map ></button></div><p class="muted">${relations.length ? 'Relationships are drawn from this world’s saved cast. Drag, zoom, and edit them in the map.' : 'No bonds yet. Add two characters, then connect them in the relationship map.'}</p></section></div>`
 }
 
 const VISUAL_OPTIONS = {
@@ -257,6 +258,12 @@ const DEFAULT_VISUAL = {
   facial_detail: 'Soft freckles', expression: 'Thoughtful', outfit: 'Field coat',
   accessories: ['Brass compass'], art_style: 'Watercolor storybook',
 }
+const SKETCH_SWATCHES = [
+  { group: 'Pastel Zen', colors: ['#FDFCF0', '#E0D7FF', '#FFD8BE', '#D4F1F4', '#685D7A'] },
+  { group: 'Skin', colors: VISUAL_OPTIONS.skin_tone.map((option) => option.color) },
+  { group: 'Hair', colors: VISUAL_OPTIONS.hair_color.map((option) => option.color) },
+  { group: 'Outfit', colors: ['#6C7160', '#555F78', '#B46F78', '#8A6B9C', '#D2A45C'] },
+]
 let portraitGradientCounter = 0
 
 function mergedVisual(visual) {
@@ -328,6 +335,71 @@ function characterPortraitPreview(character) {
   const details = `${v.hair_length} ${v.hairstyle} · ${v.hair_color} hair · ${v.eye_shape} ${v.eye_color} eyes`
   const finish = `${v.skin_tone} · ${v.facial_detail} · ${v.expression} · ${v.outfit} · ${v.art_style}`
   return `<div class="character-live-preview" id="character-live-preview"><div class="portrait-stage" id="character-portrait">${characterPortraitSvg(v, character.name)}</div>${character.portrait_url ? `<div class="uploaded-reference"><span>Uploaded reference</span><img src="${escapeHtml(character.portrait_url)}" alt="Uploaded portrait reference for ${escapeHtml(character.name)}"></div>` : ''}<div class="character-live-copy"><strong>Live layered portrait</strong><small class="look-summary">${escapeHtml(details)}</small><small class="look-finish">${escapeHtml(finish)}</small></div></div>`
+}
+
+function sketchMarkup(character, compact = false) {
+  const swatches = SKETCH_SWATCHES.map((group) => `<div class="swatch-group"><small>${escapeHtml(group.group)}</small><div class="swatch-row">${group.colors.map((color) => `<button type="button" class="color-swatch" data-canvas-swatch="${color}" style="--swatch:${color}" aria-label="Use ${escapeHtml(color)}" title="${escapeHtml(color)}"></button>`).join('')}</div></div>`).join('')
+  return `<section class="sketch-studio ${compact ? 'drawer-sketch' : ''}" data-sketch-root data-character-id="${escapeHtml(character.id)}"><div class="sketch-head"><div><div class="section-kicker">SKETCH & PAINT STUDIO</div><strong>${escapeHtml(character.name)} · character canvas</strong></div>${compact ? '' : `<button type="button" class="text-button" data-action="draw-portrait" data-id="${escapeHtml(character.id)}">Open larger canvas</button>`}</div><div class="sketch-body"><div class="sketch-canvas-wrap"><canvas data-portrait-canvas width="720" height="900" aria-label="Sketch and paint canvas for ${escapeHtml(character.name)}"></canvas></div><div class="sketch-controls"><div class="canvas-mode-row"><button type="button" class="small-action active" data-canvas-mode="brush">Brush</button><button type="button" class="small-action" data-canvas-mode="eraser">Eraser</button></div><label class="field"><span>Brush size <output data-canvas-size-output>14</output>px</span><input type="range" data-canvas-size min="2" max="48" value="14"></label><label class="field"><span>Custom color</span><input type="color" data-canvas-color value="#685D7A"></label><div class="swatch-palette">${swatches}</div><div class="canvas-action-row"><button type="button" class="small-action" data-canvas-action="undo" disabled>Undo</button><button type="button" class="small-action" data-canvas-action="clear">Clear canvas</button><button type="button" class="small-action" data-canvas-action="load-base">Load base silhouette</button><button type="button" class="small-action" data-canvas-action="load-portrait">Load saved portrait</button></div><button type="button" class="primary-button canvas-save" data-canvas-action="save">Save drawing as portrait</button><p class="visual-note">Paint on the 720 × 900 canvas. Saving writes a real PNG to this workspace and updates the character portrait immediately.</p></div></div></section>`
+}
+
+function paintBaseSilhouette(canvas, visual, name) {
+  const context = canvas.getContext('2d')
+  if (!context) return
+  const v = mergedVisual(visual)
+  const width = canvas.width
+  const height = canvas.height
+  const hair = optionColor(VISUAL_OPTIONS.hair_color, v.hair_color, '#4b352e')
+  const eye = optionColor(VISUAL_OPTIONS.eye_color, v.eye_color, '#71816b')
+  const skin = optionColor(VISUAL_OPTIONS.skin_tone, v.skin_tone, '#a86f55')
+  const clothing = outfitColor(v.outfit)
+  const gradient = context.createLinearGradient(0, 0, width, height)
+  gradient.addColorStop(0, '#E0D7FF')
+  gradient.addColorStop(1, '#FFD8BE')
+  context.fillStyle = gradient
+  context.fillRect(0, 0, width, height)
+  context.fillStyle = 'rgba(255,255,255,.28)'
+  context.beginPath(); context.arc(100, 110, 90, 0, Math.PI * 2); context.fill()
+  context.beginPath(); context.arc(640, 220, 120, 0, Math.PI * 2); context.fill()
+  const cx = width / 2
+  const cy = height / 2 + 30
+  const head = 150
+  const long = /long|waist|flowing|braid/i.test(v.hair_length)
+  context.fillStyle = hair
+  if (long) { context.beginPath(); context.ellipse(cx, cy + 90, head + 60, 290, 0, 0, Math.PI * 2); context.fill() }
+  context.fillStyle = clothing
+  context.beginPath(); context.ellipse(cx, cy + 360, 260, 190, 0, 0, Math.PI * 2); context.fill()
+  context.fillStyle = skin
+  context.fillRect(cx - 48, cy + 110, 96, 130)
+  context.beginPath(); context.ellipse(cx, cy, head, head * 1.12, 0, 0, Math.PI * 2); context.fill()
+  context.lineWidth = 5; context.strokeStyle = hair; context.stroke()
+  context.fillStyle = hair
+  context.beginPath(); context.ellipse(cx, cy - 96, head + 18, 78, 0, Math.PI, Math.PI * 2); context.fill()
+  const eyeY = cy - 28
+  for (const side of [-1, 1]) {
+    const ex = cx + side * 58
+    context.fillStyle = '#FFFDF5'
+    context.beginPath(); context.ellipse(ex, eyeY, 26, 18, 0, 0, Math.PI * 2); context.fill()
+    context.fillStyle = eye
+    context.beginPath(); context.arc(ex, eyeY + 2, 12, 0, Math.PI * 2); context.fill()
+    context.fillStyle = '#1A1B26'
+    context.beginPath(); context.arc(ex, eyeY + 2, 5, 0, Math.PI * 2); context.fill()
+    context.strokeStyle = hair; context.lineWidth = 8; context.lineCap = 'round'
+    context.beginPath(); context.moveTo(ex - 28, eyeY - 32); context.lineTo(ex + 26, eyeY - 38); context.stroke()
+  }
+  context.strokeStyle = '#8C5B5B'; context.lineWidth = 6
+  context.beginPath()
+  if (/smile|warm|joy/i.test(v.expression)) context.arc(cx, cy + 60, 34, 0.15, Math.PI - 0.15)
+  else if (/sad|melanch/i.test(v.expression)) context.arc(cx, cy + 92, 34, Math.PI + 0.15, Math.PI * 2 - 0.15)
+  else { context.moveTo(cx - 30, cy + 76); context.lineTo(cx + 30, cy + 76) }
+  context.stroke()
+  if (/glasses/i.test(String(v.accessories))) {
+    context.strokeStyle = '#4A3B50'; context.lineWidth = 5
+    for (const side of [-1, 1]) { context.beginPath(); context.arc(cx + side * 58, eyeY, 34, 0, Math.PI * 2); context.stroke() }
+    context.beginPath(); context.moveTo(cx - 24, eyeY); context.lineTo(cx + 24, eyeY); context.stroke()
+  }
+  context.fillStyle = '#3D3B50'
+  context.font = '600 34px "DM Sans", Arial, sans-serif'
+  context.fillText(String(name || 'Character').slice(0, 28), 40, height - 42)
 }
 
 function visualFromForm(form) {
@@ -803,6 +875,23 @@ async function decideAi(decision) {
   } catch (error) { notify(error.message, 'error') }
 }
 
+function panelFrameClass(panel, layout) {
+  const value = layout === 'Vertical Webtoon' ? 'Webtoon' : panel?.aspect_ratio || '16:9'
+  if (value === '4:3') return 'aspect-4-3'
+  if (value === '1:1') return 'aspect-1-1'
+  if (value === 'Webtoon') return 'aspect-webtoon'
+  return 'aspect-16-9'
+}
+
+function panelCaptionClass(panel) {
+  return panel?.caption_position === 'top' ? 'caption-top' : 'caption-bottom'
+}
+
+function panelBubbleClass(panel) {
+  const value = panel?.bubble_position || 'right'
+  return ['left', 'center', 'right'].includes(value) ? `bubble-${value}` : 'bubble-right'
+}
+
 function renderComic() {
   if (!state.world) { screen.innerHTML = requireWorldScreen('Open comic studio'); return }
   const scene = currentScene()
@@ -814,10 +903,10 @@ function renderComic() {
   const panelGrid = state.panelsLoading && !state.panels.length
     ? `<div class="panel-state loading"><span class="loading-spinner" aria-hidden="true"></span><span>Loading this scene’s saved panels…</span></div>`
     : state.panels.length
-      ? `<div class="panel-grid ${layout === 'Vertical Webtoon' ? 'webtoon' : ''}">${state.panels.map((item, index) => {
+      ? `<section class="comic-page ${layout === 'Vertical Webtoon' ? 'webtoon' : ''}" aria-label="Illustrated comic page"><div class="comic-page-head"><span>TALECHEMY PANEL PRESS</span><strong>${escapeHtml(scene?.title || 'Scene')}</strong><small>${state.panels.length} frame${state.panels.length === 1 ? '' : 's'} · ${layout === 'Vertical Webtoon' ? 'vertical webtoon' : 'grid strip'}</small></div><div class="panel-grid ${layout === 'Vertical Webtoon' ? 'webtoon' : ''}">${state.panels.map((item, index) => {
         const busy = Boolean(state.panelBusy[item.id])
-        return `<div class="comic-panel ${item.id === activePanel?.id ? 'selected' : ''} ${busy ? 'is-busy' : ''}" role="button" tabIndex="0" draggable="${busy ? 'false' : 'true'}" data-action="select-panel" data-id="${escapeHtml(item.id)}" data-panel-id="${escapeHtml(item.id)}" ${busy ? 'aria-busy="true"' : ''}><div class="panel-art">${item.image_url ? `<img src="${escapeHtml(item.image_url)}" alt="Local illustration for panel ${index + 1}">` : `<span class="panel-missing">No illustration saved yet</span>`}<span class="panel-number">${String(index + 1).padStart(2, '0')}</span>${item.dialogue ? `<span class="panel-dialogue-overlay">“${escapeHtml(item.dialogue.slice(0, 120))}”</span>` : ''}${item.caption ? `<span class="panel-caption-overlay">${escapeHtml(item.caption.slice(0, 90))}</span>` : ''}${busy ? '<span class="panel-busy">Drawing…</span>' : ''}</div><div class="panel-caption">${escapeHtml(item.caption || item.dialogue || `Panel ${index + 1}`)}</div><small class="panel-setting">${escapeHtml(item.setting || item.action || 'Setting and action not set')}</small></div>`
-      }).join('')}</div>`
+        return `<div class="comic-panel ${panelFrameClass(item, layout)} ${panelCaptionClass(item)} ${panelBubbleClass(item)} ${item.id === activePanel?.id ? 'selected' : ''} ${busy ? 'is-busy' : ''}" role="button" tabIndex="0" draggable="${busy ? 'false' : 'true'}" data-action="select-panel" data-id="${escapeHtml(item.id)}" data-panel-id="${escapeHtml(item.id)}" ${busy ? 'aria-busy="true"' : ''}><div class="panel-art">${item.image_url ? `<img src="${escapeHtml(item.image_url)}" alt="Local illustration for panel ${index + 1}">` : `<span class="panel-missing">No illustration saved yet</span>`}<span class="panel-number">${String(index + 1).padStart(2, '0')}</span>${item.dialogue ? `<span class="panel-dialogue-overlay">“${escapeHtml(item.dialogue.slice(0, 120))}”</span>` : ''}${item.caption ? `<span class="panel-caption-overlay">${escapeHtml(item.caption.slice(0, 90))}</span>` : ''}${busy ? '<span class="panel-busy">Drawing…</span>' : ''}</div><div class="panel-meta"><small class="panel-setting">${escapeHtml(item.setting || item.action || 'Setting and action not set')}</small><span class="panel-caption">${escapeHtml(item.caption || item.dialogue || `Panel ${index + 1}`)}</span></div></div>`
+      }).join('')}</div></section>`
       : `<div class="empty-state"><span class="empty-icon">C</span><h3>No panels in this scene yet</h3><p>Add a panel by hand, or build a breakdown from the scene’s saved text and visual direction. Illustrations are drawn locally from your saved cast.</p><button class="primary-button" data-action="generate-panels" ${scene && !state.panelBusy.generate ? '' : 'disabled'}>Generate panels</button><button class="secondary-button" data-action="add-panel" ${scene ? '' : 'disabled'}>Add a blank panel</button></div>`
   const editor = activePanel && !state.panelsLoading ? renderPanelEditor(activePanel) : ''
   screen.innerHTML = `<div class="section-head"><div><span class="section-kicker">THE PANEL PRESS · ${escapeHtml(state.world.title.toUpperCase())}</span><h1>A scene, frame by frame.</h1><p>Each panel keeps its own setting, action, dialogue, cast, and local illustration. Regenerating one panel leaves the others alone.</p></div><div class="inline-actions"><button class="secondary-button" data-action="toggle-layout" ${state.panels.length ? '' : 'disabled'}>${layout === 'Vertical Webtoon' ? 'Switch to grid' : 'Vertical webtoon'}</button><button class="secondary-button" data-action="reload-panels">Reload panels</button><button class="secondary-button" data-action="generate-panels" ${scene && !state.panelBusy.generate ? '' : 'disabled'}>${state.panelBusy.generate ? 'Drawing…' : 'Generate panels'}</button><button class="primary-button" data-action="add-panel" ${scene ? '' : 'disabled'}>+ Add panel</button></div></div><div class="comic-toolbar"><label class="field"><span>Scene</span><select id="comic-scene-select">${scenes.map((item) => `<option value="${escapeHtml(item.id)}" ${item.id === scene?.id ? 'selected' : ''}>${escapeHtml(item.title)}</option>`).join('')}</select></label><label class="field panel-count-field"><span>Panels</span><input id="panel-count" type="number" min="1" max="12" value="${state.panelDraftCount || 4}"></label><span class="saved-indicator">${state.panels.length} saved panel${state.panels.length === 1 ? '' : 's'} · local illustrations · drag to reorder</span></div>${errorBanner}${loadingBanner}${panelGrid}${editor}`
@@ -826,7 +915,7 @@ function renderComic() {
 function renderPanelEditor(panel) {
   const busy = Boolean(state.panelBusy[panel.id])
   const cast = state.world.characters || []
-  return `<form class="panel panel-editor" id="panel-form" data-id="${escapeHtml(panel.id)}"><div class="panel-editor-head"><div><div class="section-kicker">PANEL BREAKDOWN</div><h2>${escapeHtml(panel.caption || panel.description || 'New panel')}</h2></div><div class="inline-actions">${panel.image_url ? `<a class="secondary-button" href="/api/panels/${escapeHtml(panel.id)}/image" download>Download image</a>` : ''}<button type="button" class="secondary-button" data-action="regenerate-panel" data-id="${escapeHtml(panel.id)}" ${busy ? 'disabled' : ''}>${busy ? 'Drawing…' : panel.image_url ? 'Regenerate panel' : 'Illustrate panel'}</button></div></div><div class="panel-breakdown"><div><span>Setting</span><strong>${escapeHtml(panel.setting || 'Not set')}</strong></div><div><span>Action</span><strong>${escapeHtml(panel.action || 'Not set')}</strong></div><div><span>Camera</span><strong>${escapeHtml(panel.camera || 'Not set')}</strong></div><div><span>Cast</span><strong>${escapeHtml((panel.character_refs || []).map((id) => cast.find((character) => character.id === id)?.name).filter(Boolean).join(', ') || 'No saved cast references')}</strong></div></div><div class="form-grid"><label class="field"><span>Setting</span><textarea name="setting" maxlength="2000" placeholder="Where this panel happens">${escapeHtml(panel.setting || '')}</textarea></label><label class="field"><span>Action</span><textarea name="action" maxlength="2000" placeholder="What happens in this beat">${escapeHtml(panel.action || '')}</textarea></label><label class="field full"><span>Visual prompt · used by the local renderer</span><textarea name="visual_prompt" placeholder="Describe the shot the generator should draw">${escapeHtml(panel.visual_prompt || '')}</textarea></label><label class="field"><span>Illustration notes</span><textarea name="description">${escapeHtml(panel.description || '')}</textarea></label><label class="field"><span>Dialogue overlay</span><textarea name="dialogue">${escapeHtml(panel.dialogue || '')}</textarea></label><label class="field"><span>Narration caption overlay</span><textarea name="caption">${escapeHtml(panel.caption || '')}</textarea></label><label class="field"><span>Art style</span><input name="art_style" value="${escapeHtml(panel.art_style || state.world.art_style)}"></label><label class="field"><span>Mood</span><input name="mood" value="${escapeHtml(panel.mood || '')}"></label><label class="field"><span>Lighting</span><input name="lighting" value="${escapeHtml(panel.lighting || '')}"></label><label class="field"><span>Camera perspective</span><input name="camera" value="${escapeHtml(panel.camera || '')}"></label><label class="field"><span>Cast references</span><select name="character_refs" multiple size="${Math.max(3, Math.min(6, cast.length))}">${cast.map((character) => `<option value="${escapeHtml(character.id)}" ${(panel.character_refs || []).includes(character.id) ? 'selected' : ''}>${escapeHtml(character.name)} · ${escapeHtml(character.role || 'Character')}</option>`).join('')}</select><small>Saved looks from these characters guide the local illustration.</small></label><label class="field"><span>Attach panel image</span><input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label></div><p class="panel-form-error form-error hidden" id="panel-form-error"></p><div class="form-actions"><button type="button" class="secondary-button" data-action="move-panel" data-id="${escapeHtml(panel.id)}" data-direction="-1">Move left</button><button type="button" class="secondary-button" data-action="move-panel" data-id="${escapeHtml(panel.id)}" data-direction="1">Move right</button><button type="button" class="danger-button" data-action="delete-panel" data-id="${escapeHtml(panel.id)}">Delete panel</button><button class="primary-button" type="submit" ${busy ? 'disabled' : ''}>Save panel</button></div><p class="visual-note">Illustrations are deterministic local drafts generated from saved notes and character looks. No external image service is configured.</p></form>`
+  return `<form class="panel panel-editor" id="panel-form" data-id="${escapeHtml(panel.id)}"><div class="panel-editor-head"><div><div class="section-kicker">PANEL BREAKDOWN</div><h2>${escapeHtml(panel.caption || panel.description || 'New panel')}</h2></div><div class="inline-actions">${panel.image_url ? `<a class="secondary-button" href="/api/panels/${escapeHtml(panel.id)}/image" download>Download image</a>` : ''}<button type="button" class="secondary-button" data-action="regenerate-panel" data-id="${escapeHtml(panel.id)}" ${busy ? 'disabled' : ''}>${busy ? 'Drawing…' : panel.image_url ? 'Regenerate panel' : 'Illustrate panel'}</button></div></div><div class="panel-breakdown"><div><span>Setting</span><strong>${escapeHtml(panel.setting || 'Not set')}</strong></div><div><span>Action</span><strong>${escapeHtml(panel.action || 'Not set')}</strong></div><div><span>Camera</span><strong>${escapeHtml(panel.camera || 'Not set')}</strong></div><div><span>Cast</span><strong>${escapeHtml((panel.character_refs || []).map((id) => cast.find((character) => character.id === id)?.name).filter(Boolean).join(', ') || 'No saved cast references')}</strong></div></div><div class="form-grid"><label class="field"><span>Setting</span><textarea name="setting" maxlength="2000" placeholder="Where this panel happens">${escapeHtml(panel.setting || '')}</textarea></label><label class="field"><span>Action</span><textarea name="action" maxlength="2000" placeholder="What happens in this beat">${escapeHtml(panel.action || '')}</textarea></label><label class="field full"><span>Visual prompt · used by the local renderer</span><textarea name="visual_prompt" placeholder="Describe the shot the generator should draw">${escapeHtml(panel.visual_prompt || '')}</textarea></label><label class="field"><span>Illustration notes</span><textarea name="description">${escapeHtml(panel.description || '')}</textarea></label><label class="field"><span>Dialogue overlay</span><textarea name="dialogue">${escapeHtml(panel.dialogue || '')}</textarea></label><label class="field"><span>Narration caption overlay</span><textarea name="caption">${escapeHtml(panel.caption || '')}</textarea></label><label class="field"><span>Art style</span><input name="art_style" value="${escapeHtml(panel.art_style || state.world.art_style)}"></label><label class="field"><span>Mood</span><input name="mood" value="${escapeHtml(panel.mood || '')}"></label><label class="field"><span>Lighting</span><input name="lighting" value="${escapeHtml(panel.lighting || '')}"></label><label class="field"><span>Camera perspective</span><input name="camera" value="${escapeHtml(panel.camera || '')}"></label><label class="field"><span>Frame shape</span><select name="aspect_ratio">${['16:9', '4:3', '1:1', 'Webtoon'].map((value) => `<option value="${value}" ${(panel.aspect_ratio || '16:9') === value ? 'selected' : ''}>${value === 'Webtoon' ? 'Vertical Webtoon' : value}</option>`).join('')}</select></label><label class="field"><span>Narration box</span><select name="caption_position"><option value="bottom" ${panel.caption_position !== 'top' ? 'selected' : ''}>Bottom banner</option><option value="top" ${panel.caption_position === 'top' ? 'selected' : ''}>Top banner</option></select></label><label class="field"><span>Speech bubble</span><select name="bubble_position">${['right', 'left', 'center'].map((value) => `<option value="${value}" ${(panel.bubble_position || 'right') === value ? 'selected' : ''}>${value[0].toUpperCase() + value.slice(1)}</option>`).join('')}</select></label><label class="field"><span>Cast references</span><select name="character_refs" multiple size="${Math.max(3, Math.min(6, cast.length))}">${cast.map((character) => `<option value="${escapeHtml(character.id)}" ${(panel.character_refs || []).includes(character.id) ? 'selected' : ''}>${escapeHtml(character.name)} · ${escapeHtml(character.role || 'Character')}</option>`).join('')}</select><small>Saved looks from these characters guide the local illustration.</small></label><label class="field"><span>Attach panel image</span><input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label></div><p class="panel-form-error form-error hidden" id="panel-form-error"></p><div class="form-actions"><button type="button" class="secondary-button" data-action="move-panel" data-id="${escapeHtml(panel.id)}" data-direction="-1">Move left</button><button type="button" class="secondary-button" data-action="move-panel" data-id="${escapeHtml(panel.id)}" data-direction="1">Move right</button><button type="button" class="danger-button" data-action="delete-panel" data-id="${escapeHtml(panel.id)}">Delete panel</button><button class="primary-button" type="submit" ${busy ? 'disabled' : ''}>Save panel</button></div><p class="visual-note">Illustrations are deterministic local drafts generated from saved notes and character looks. No external image service is configured.</p></form>`
 }
 
 async function generatePanels() {
@@ -952,15 +1041,21 @@ function openPortraitDrawer(characterId) {
   const character = state.world?.characters.find((item) => item.id === characterId)
   if (!character) return
   setWorkspaceInert(true)
-  drawerRoot.innerHTML = `<div class="drawer-backdrop"><aside class="drawer-card portrait-drawer" role="dialog" aria-modal="true" aria-labelledby="portrait-drawer-title"><div class="modal-head"><h2 id="portrait-drawer-title">Draw ${escapeHtml(character.name)}’s portrait</h2><button class="icon-button" data-action="close-drawer" aria-label="Close drawing canvas">x</button></div><p class="page-subtitle">Paint directly in the browser. The saved result is a real PNG in this project’s character references.</p><div class="canvas-toolbar"><button type="button" class="small-action active" data-canvas-mode="brush">Brush</button><button type="button" class="small-action" data-canvas-mode="eraser">Eraser</button><label class="field"><span>Color</span><input type="color" id="canvas-color" value="#685D7A"></label><label class="field"><span>Size</span><input type="range" id="canvas-size" min="2" max="48" value="14"></label><button type="button" class="small-action" data-canvas-action="undo">Undo</button><button type="button" class="small-action" data-canvas-action="clear">Clear</button></div><canvas id="portrait-canvas" width="720" height="900" aria-label="Character portrait drawing canvas"></canvas><div class="form-actions"><button type="button" class="small-action" data-action="close-drawer">Cancel</button><button type="button" class="primary-button" data-canvas-action="save">Save drawing</button></div></aside></div>`
-  bindPortraitCanvas(characterId)
+  drawerRoot.innerHTML = `<div class="drawer-backdrop"><aside class="drawer-card portrait-drawer" role="dialog" aria-modal="true" aria-labelledby="portrait-drawer-title"><div class="modal-head"><h2 id="portrait-drawer-title">Draw ${escapeHtml(character.name)}’s portrait</h2><button class="icon-button" data-action="close-drawer" aria-label="Close drawing canvas">x</button></div>${sketchMarkup(character, true)}<div class="form-actions"><button type="button" class="small-action" data-action="close-drawer">Cancel</button></div></aside></div>`
+  bindPortraitCanvas(characterId, drawerRoot.querySelector('[data-sketch-root]'))
 }
 
-function bindPortraitCanvas(characterId) {
-  const canvas = document.getElementById('portrait-canvas')
+function bindPortraitCanvas(characterId, root = document) {
+  const scope = root instanceof Element ? root : document
+  const canvas = scope.querySelector('[data-portrait-canvas]')
   if (!(canvas instanceof HTMLCanvasElement)) return
   const context = canvas.getContext('2d')
   if (!context) return
+  const colorInput = scope.querySelector('[data-canvas-color]')
+  const sizeInput = scope.querySelector('[data-canvas-size]')
+  const sizeOutput = scope.querySelector('[data-canvas-size-output]')
+  const undoButtons = scope.querySelectorAll('[data-canvas-action="undo"]')
+  const saveButtons = scope.querySelectorAll('[data-canvas-action="save"]')
   const history = []
   let mode = 'brush'
   let drawing = false
@@ -969,10 +1064,14 @@ function bindPortraitCanvas(characterId) {
   context.fillRect(0, 0, canvas.width, canvas.height)
   context.lineCap = 'round'
   context.lineJoin = 'round'
+
+  function setUndoState() {
+    undoButtons.forEach((item) => { item.disabled = history.length === 0 })
+  }
   function snapshot() {
     history.push(context.getImageData(0, 0, canvas.width, canvas.height))
     if (history.length > 25) history.shift()
-    document.querySelectorAll('[data-canvas-action="undo"]').forEach((item) => { item.disabled = history.length === 0 })
+    setUndoState()
   }
   function point(event) {
     const rect = canvas.getBoundingClientRect()
@@ -990,45 +1089,68 @@ function bindPortraitCanvas(characterId) {
   canvas.addEventListener('pointermove', (event) => {
     if (!drawing) return
     const position = point(event)
-    context.strokeStyle = mode === 'eraser' ? background : document.getElementById('canvas-color').value
-    context.lineWidth = Number(document.getElementById('canvas-size').value || 14) * (mode === 'eraser' ? 2 : 1)
+    context.strokeStyle = mode === 'eraser' ? background : colorInput?.value || '#685D7A'
+    context.lineWidth = Number(sizeInput?.value || 14) * (mode === 'eraser' ? 2 : 1)
     context.lineTo(position.x, position.y)
     context.stroke()
   })
   const stop = () => { drawing = false }
   canvas.addEventListener('pointerup', stop)
   canvas.addEventListener('pointercancel', stop)
-  document.querySelectorAll('[data-canvas-mode]').forEach((button) => button.addEventListener('click', () => {
-    mode = button.dataset.canvasMode
-    document.querySelectorAll('[data-canvas-mode]').forEach((item) => item.classList.toggle('active', item === button))
+  sizeInput?.addEventListener('input', () => { if (sizeOutput) sizeOutput.textContent = sizeInput.value })
+  scope.querySelectorAll('[data-canvas-swatch]').forEach((swatch) => swatch.addEventListener('click', () => {
+    if (colorInput) colorInput.value = swatch.dataset.canvasSwatch
+    scope.querySelectorAll('[data-canvas-swatch]').forEach((item) => item.classList.toggle('active', item === swatch))
   }))
-  document.querySelectorAll('[data-canvas-action]').forEach((button) => button.addEventListener('click', async () => {
+  scope.querySelectorAll('[data-canvas-mode]').forEach((button) => button.addEventListener('click', () => {
+    mode = button.dataset.canvasMode
+    scope.querySelectorAll('[data-canvas-mode]').forEach((item) => item.classList.toggle('active', item === button))
+  }))
+  scope.querySelectorAll('[data-canvas-action]').forEach((button) => button.addEventListener('click', async () => {
     const action = button.dataset.canvasAction
     if (action === 'undo') {
       const previous = history.pop()
       if (previous) context.putImageData(previous, 0, 0)
-      document.querySelectorAll('[data-canvas-action="undo"]').forEach((item) => { item.disabled = history.length === 0 })
+      setUndoState()
     } else if (action === 'clear') {
       snapshot()
       context.fillStyle = background
       context.fillRect(0, 0, canvas.width, canvas.height)
+    } else if (action === 'load-base') {
+      snapshot()
+      const form = scope.closest('form') || document.getElementById('character-form')
+      const character = state.world?.characters.find((item) => item.id === characterId)
+      paintBaseSilhouette(canvas, form ? visualFromForm(form) : character?.visual, form?.querySelector('[name=name]')?.value || character?.name || 'Character')
+      notify('Base silhouette loaded. Paint over it with the brush tools.')
+    } else if (action === 'load-portrait') {
+      const character = state.world?.characters.find((item) => item.id === characterId)
+      if (!character?.portrait_url) { notify('Generate or upload a portrait first, then load it onto the canvas.', 'error'); return }
+      const image = new Image()
+      image.onload = () => {
+        snapshot()
+        const scale = Math.max(canvas.width / image.width, canvas.height / image.height)
+        const drawWidth = image.width * scale
+        const drawHeight = image.height * scale
+        context.drawImage(image, (canvas.width - drawWidth) / 2, (canvas.height - drawHeight) / 2, drawWidth, drawHeight)
+        notify('Saved portrait loaded onto the canvas.')
+      }
+      image.onerror = () => notify('That portrait could not be loaded.', 'error')
+      image.src = character.portrait_url
     } else if (action === 'save') {
-      button.disabled = true
-      button.textContent = 'Saving…'
+      saveButtons.forEach((item) => { item.disabled = true; item.textContent = 'Saving…' })
       try {
         await api(`/api/characters/${characterId}/portrait/draw`, { method: 'POST', body: JSON.stringify({ image: canvas.toDataURL('image/png') }) })
         await refreshWorld(state.world.id)
-        drawerRoot.innerHTML = ''
-        setWorkspaceInert(false)
-        notify('Drawing saved as a local PNG reference.')
+        if (scope.closest('.drawer-card')) { drawerRoot.innerHTML = ''; setWorkspaceInert(false) }
+        else render()
+        notify('Drawing saved as a local PNG portrait.')
       } catch (error) {
-        button.disabled = false
-        button.textContent = 'Save drawing'
+        saveButtons.forEach((item) => { item.disabled = false; item.textContent = 'Save drawing as portrait' })
         notify(error.message, 'error')
       }
     }
   }))
-  document.querySelector('[data-canvas-action="undo"]')?.setAttribute('disabled', 'true')
+  setUndoState()
 }
 
 function openVersionDrawer() {
@@ -1315,6 +1437,7 @@ async function handlePanelForm(event) {
       description: data.description, visual_prompt: data.visual_prompt, dialogue: data.dialogue, caption: data.caption,
       art_style: data.art_style, mood: data.mood, lighting: data.lighting, camera: data.camera,
       setting: data.setting, action: data.action,
+      aspect_ratio: data.aspect_ratio, caption_position: data.caption_position, bubble_position: data.bubble_position,
     }
     payload.character_refs = Array.from(form.querySelector('[name=character_refs]')?.selectedOptions || []).map((option) => option.value)
     if (image) payload.image_upload_id = image.id
@@ -1542,7 +1665,8 @@ async function actionClick(button) {
   if (action === 'add-panel') {
     const scene=currentScene()
     if(!scene)return
-    try{const panel=await api(`/api/scenes/${scene.id}/panels`,{method:'POST',body:JSON.stringify({description:'',art_style:state.world.art_style})});state.panels.push(panel);state.panelId=panel.id;render();notify('A blank panel was added. Add your own visual notes or attach artwork.')}catch(error){notify(error.message,'error')}
+    const reference=state.panels[0]||{}
+    try{const panel=await api(`/api/scenes/${scene.id}/panels`,{method:'POST',body:JSON.stringify({description:'',art_style:state.world.art_style,layout:reference.layout||'Grid',aspect_ratio:reference.aspect_ratio||'16:9',caption_position:reference.caption_position||'bottom',bubble_position:reference.bubble_position||'right'})});state.panels.push(panel);state.panelId=panel.id;render();notify('A blank panel was added. Add your own visual notes or attach artwork.')}catch(error){notify(error.message,'error')}
     return
   }
   if (action === 'delete-panel') {
@@ -1560,7 +1684,7 @@ async function actionClick(button) {
   }
   if (action === 'toggle-layout') {
     const layout=state.panels[0]?.layout==='Vertical Webtoon'?'Grid':'Vertical Webtoon'
-    try{await Promise.all(state.panels.map((panel)=>api(`/api/panels/${panel.id}`,{method:'PATCH',body:JSON.stringify({layout})})));state.panels=state.panels.map((panel)=>({...panel,layout}));render()}catch(error){notify(error.message,'error')}
+    try{const updated=await Promise.all(state.panels.map((panel)=>api(`/api/panels/${panel.id}`,{method:'PATCH',body:JSON.stringify({layout})})));state.panels=updated;render()}catch(error){notify(error.message,'error')}
     return
   }
   if (action === 'generate-panels') return generatePanels()

@@ -29,3 +29,56 @@ body{font-size:15px;line-height:1.6}button,input,textarea,select{font-size:15px;
 .graph-edge-label{font-size:13px}
 .field,.field span,.page-subtitle,.section-kicker,.eyebrow,.world-card-footer small,.tree-scene small,.activity-item small,.character-row-copy small,.character-live-copy small,.relationship-row small,.stat-card small,.folio-preview small,.settings-row span small,.editor-toolbar small,.graph-facts small,.graph-connection small,.panel-editor .field small,.canvas-toolbar .field span,.panel-setting,.visual-note,.empty-state p,.world-description{color:#4E4C63}
 .theme-dark .field,.theme-dark .field span,.theme-dark .page-subtitle,.theme-dark .section-kicker,.theme-dark .eyebrow,.theme-dark .world-card-footer small,.theme-dark .tree-scene small,.theme-dark .activity-item small,.theme-dark .character-row-copy small,.theme-dark .character-live-copy small,.theme-dark .relationship-row small,.theme-dark .stat-card small,.theme-dark .folio-preview small,.theme-dark .settings-row span small,.theme-dark .editor-toolbar small,.theme-dark .graph-facts small,.theme-dark .graph-connection small,.theme-dark .panel-editor .field small,.theme-dark .canvas-toolbar .field span,.theme-dark .panel-setting,.theme-dark .visual-note,.theme-dark .empty-state p,.theme-dark .world-description{color:#C5C2DC}
+
+/* Character Sketch & Paint Studio (inline dossier + full drawer). */
+.sketch-studio{margin-top:22px;padding-top:20px;border-top:1px solid var(--line,rgba(120,110,160,.2))}
+.sketch-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:14px}
+.sketch-head strong{display:block;margin-top:4px;color:var(--ink);font-size:15px}
+.sketch-body{display:grid;grid-template-columns:minmax(260px,360px) minmax(0,1fr);gap:18px;align-items:start}
+.sketch-canvas-wrap{display:grid;place-items:center}
+.sketch-studio canvas{display:block;width:100%;max-width:360px;aspect-ratio:720/900;border:2px solid var(--line,rgba(120,110,160,.28));border-radius:14px;background:#FDFCF0;touch-action:none;box-shadow:inset 0 2px 12px rgba(61,59,80,.08)}
+.sketch-controls{display:grid;gap:12px}
+.canvas-mode-row,.canvas-action-row{display:flex;flex-wrap:wrap;gap:7px}
+.swatch-palette{display:grid;gap:9px}
+.swatch-group>small{display:block;margin-bottom:5px;color:var(--muted);font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+.swatch-row{display:flex;flex-wrap:wrap;gap:6px}
+.color-swatch{width:24px;height:24px;border:2px solid rgba(61,59,80,.18);border-radius:50%;background:var(--swatch);box-shadow:inset 0 1px 2px rgba(255,255,255,.5)}
+.color-swatch.active{outline:3px solid #9d8bb8;outline-offset:2px}
+.color-swatch:hover{transform:translateY(-1px)}
+.canvas-save{justify-self:start;min-height:36px}
+.drawer-sketch{margin-top:0;padding-top:0;border-top:0}
+.drawer-sketch .sketch-body{grid-template-columns:minmax(240px,1fr)}
+.drawer-sketch .sketch-controls{grid-template-columns:1fr}
+.theme-dark .sketch-studio{border-color:rgba(224,215,255,.18)}
+.theme-dark .sketch-head strong{color:#F4F3FA}
+.theme-dark .sketch-studio canvas{border-color:rgba(224,215,255,.22)}
+
+/* Comic strip/page framing, gutters, and overlay lettering. */
+.comic-page{padding:18px;border:1px solid var(--line);border-radius:18px;background:var(--surface);box-shadow:0 12px 30px rgba(61,59,80,.08)}
+.comic-page-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;padding-bottom:10px;border-bottom:2px solid var(--line)}
+.comic-page-head span{color:var(--lav-ink);font-size:11px;font-weight:800;letter-spacing:.12em}
+.comic-page-head strong{font:500 18px Fraunces,Georgia,serif}
+.comic-page-head small{color:var(--muted);font-size:12px}
+.panel-grid{gap:16px}
+.comic-panel{border:2px solid var(--line);border-radius:8px;box-shadow:0 5px 14px rgba(61,59,80,.1)}
+.panel-art{height:auto;aspect-ratio:16/9;overflow:hidden;background:#FDFCF0}
+.comic-panel.aspect-4-3 .panel-art{aspect-ratio:4/3}
+.comic-panel.aspect-1-1 .panel-art{aspect-ratio:1/1}
+.comic-panel.aspect-webtoon .panel-art,.panel-grid.webtoon .comic-panel .panel-art{aspect-ratio:2/3}
+.panel-art img{display:block;width:100%;height:100%;object-fit:cover}
+.panel-meta{display:flex;flex-direction:column;gap:3px;padding:8px 10px 10px;background:var(--surface)}
+.panel-meta .panel-setting{font-size:12px}
+.panel-meta .panel-caption{color:var(--ink);font-size:13px;font-weight:650}
+.panel-number{top:8px;left:8px;border:1px solid rgba(61,59,80,.16);font-weight:800}
+.panel-dialogue-overlay{right:auto;left:14px;bottom:58px;max-width:64%;border:2px solid rgba(61,59,80,.22);border-radius:18px;background:#FDFCF0;box-shadow:0 5px 14px rgba(61,59,80,.18);font-weight:600}
+.panel-dialogue-overlay::after{content:"";position:absolute;left:26px;bottom:-12px;width:16px;height:16px;border-right:2px solid rgba(61,59,80,.22);border-bottom:2px solid rgba(61,59,80,.22);background:#FDFCF0;transform:rotate(45deg)}
+.bubble-left .panel-dialogue-overlay{right:14px;left:auto}
+.bubble-left .panel-dialogue-overlay::after{right:26px;left:auto}
+.bubble-center .panel-dialogue-overlay{left:50%;right:auto;max-width:72%;transform:translateX(-50%)}
+.bubble-center .panel-dialogue-overlay::after{left:50%;transform:translateX(-50%) rotate(45deg)}
+.panel-caption-overlay{border:1px solid rgba(61,59,80,.18);border-radius:4px;background:#FDFCF0;letter-spacing:.01em}
+.caption-top .panel-caption-overlay{top:12px;bottom:auto}
+.theme-dark .comic-page,.theme-dark .comic-panel,.theme-dark .panel-meta{background:#222436;border-color:rgba(224,215,255,.18)}
+.theme-dark .panel-art{background:#1A1B26}
+.theme-dark .panel-dialogue-overlay,.theme-dark .panel-dialogue-overlay::after,.theme-dark .panel-caption-overlay{border-color:rgba(224,215,255,.22);background:#25273B;color:#F4F3FA}
+.theme-dark .panel-meta .panel-caption{color:#F4F3FA}

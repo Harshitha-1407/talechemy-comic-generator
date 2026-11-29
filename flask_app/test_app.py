@@ -209,10 +209,14 @@ class TalechemyApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201)
         panels = response.get_json()
         self.assertEqual(len(panels), 3)
-        self.assertTrue(all(panel["image_url"] for panel in panels))
+        self.assertTrue(all(panel["image_url"] and "?v=" in panel["image_url"] for panel in panels))
+        self.assertTrue(all(panel["artwork_path"] for panel in panels))
+        saved_panels = self.client.get(f"/api/scenes/{scene_id}/panels").get_json()
+        self.assertEqual([panel["artwork_path"] for panel in saved_panels], [panel["artwork_path"] for panel in panels])
         regenerated = self.client.post(f"/api/panels/{panels[0]['id']}/regenerate", json={"variant": 7})
         self.assertEqual(regenerated.status_code, 200)
         self.assertNotEqual(regenerated.get_json()["image_url"], panels[0]["image_url"])
+        self.assertTrue(regenerated.get_json()["artwork_path"])
         image_response = self.client.get(f"/api/panels/{panels[1]['id']}/image")
         self.assertEqual(image_response.status_code, 200)
         image_response.close()
@@ -255,6 +259,11 @@ class TalechemyApiTests(unittest.TestCase):
                 "    color TEXT NOT NULL DEFAULT '',\n",
                 "    setting TEXT NOT NULL DEFAULT '',\n",
                 "    action TEXT NOT NULL DEFAULT '',\n",
+                "    portrait_path TEXT NOT NULL DEFAULT '',\n",
+                "    aspect_ratio TEXT NOT NULL DEFAULT '16:9',\n",
+                "    caption_position TEXT NOT NULL DEFAULT 'bottom',\n",
+                "    bubble_position TEXT NOT NULL DEFAULT 'right',\n",
+                "    artwork_path TEXT NOT NULL DEFAULT '',\n",
             ):
                 schema = schema.replace(line, "")
             legacy_schema.write_text(schema, encoding="utf-8")
@@ -281,11 +290,13 @@ class TalechemyApiTests(unittest.TestCase):
                 database.SCHEMA_PATH = original_schema
             db = sqlite3.connect(legacy_db)
             try:
-                panel = db.execute("SELECT setting, action, character_refs_json FROM panels WHERE id = 'panel1'").fetchone()
+                panel = db.execute("SELECT setting, action, character_refs_json, aspect_ratio, caption_position, bubble_position, artwork_path FROM panels WHERE id = 'panel1'").fetchone()
+                character = db.execute("SELECT portrait_path FROM characters WHERE id = 'a1'").fetchone()
                 relation = db.execute("SELECT direction, strength, color, progression_json FROM relationships WHERE id = 'bond1'").fetchone()
             finally:
                 db.close()
-            self.assertEqual(tuple(panel), ("", "", "[]"))
+            self.assertEqual(tuple(panel), ("", "", "[]", "16:9", "bottom", "right", ""))
+            self.assertEqual(tuple(character), ("",))
             self.assertEqual(tuple(relation), ("forward", 3, "", "[]"))
 
     def test_relationship_graph_fields_and_duplicate_connections(self):
@@ -448,7 +459,11 @@ class TalechemyApiTests(unittest.TestCase):
         self.assertEqual(generated.status_code, 201, generated.get_json())
         portrait = generated.get_json()
         self.assertTrue(portrait["portrait_url"])
+        self.assertIn("?v=", portrait["portrait_url"])
         self.assertIn("flask_app/static/images/characters/", portrait["local_path"])
+        self.assertEqual(portrait["portrait_path"], portrait["local_path"])
+        stored = next(item for item in self.client.get(f"/api/worlds/{world['id']}").get_json()["characters"] if item["id"] == character["id"])
+        self.assertEqual(stored["portrait_path"], portrait["portrait_path"])
         portrait_path = repo_root / portrait["local_path"]
 
         buffer = io.BytesIO()
@@ -457,6 +472,8 @@ class TalechemyApiTests(unittest.TestCase):
         drawn = self.client.post(f"/api/characters/{character['id']}/portrait/draw", json={"image": data_url})
         self.assertEqual(drawn.status_code, 201, drawn.get_json())
         drawing = drawn.get_json()
+        self.assertIn("?v=", drawing["portrait_url"])
+        self.assertEqual(drawing["portrait_path"], drawing["local_path"])
         drawing_path = repo_root / drawing["local_path"]
         try:
             self.assertTrue(portrait_path.exists())
@@ -511,6 +528,24 @@ class TalechemyApiTests(unittest.TestCase):
         finally:
             for path in paths:
                 path.unlink(missing_ok=True)
+
+    def test_panel_frame_and_overlay_positions_persist(self):
+        world = self.create_world()
+        scene_id = world["chapters"][0]["scenes"][0]["id"]
+        created = self.client.post(f"/api/scenes/{scene_id}/panels", json={"description": "A framed beat"})
+        self.assertEqual(created.status_code, 201)
+        panel = created.get_json()
+        self.assertEqual(panel["aspect_ratio"], "16:9")
+        updated = self.client.patch(f"/api/panels/{panel['id']}", json={
+            "aspect_ratio": "4:3", "caption_position": "top", "bubble_position": "left",
+        })
+        self.assertEqual(updated.status_code, 200)
+        saved = self.client.get(f"/api/scenes/{scene_id}/panels").get_json()[0]
+        self.assertEqual(saved["aspect_ratio"], "4:3")
+        self.assertEqual(saved["caption_position"], "top")
+        self.assertEqual(saved["bubble_position"], "left")
+        webtoon = self.client.patch(f"/api/panels/{panel['id']}", json={"layout": "Vertical Webtoon"})
+        self.assertEqual(webtoon.get_json()["aspect_ratio"], "Webtoon")
 
 
 if __name__ == "__main__":

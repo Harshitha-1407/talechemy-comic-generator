@@ -11,12 +11,17 @@ SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 MIGRATIONS: dict[str, dict[str, str]] = {
     "characters": {
         "reference_locked": "INTEGER NOT NULL DEFAULT 0",
+        "portrait_path": "TEXT NOT NULL DEFAULT ''",
     },
     "panels": {
         "character_refs_json": "TEXT NOT NULL DEFAULT '[]'",
         "setting": "TEXT NOT NULL DEFAULT ''",
         "action": "TEXT NOT NULL DEFAULT ''",
         "visual_prompt": "TEXT NOT NULL DEFAULT ''",
+        "aspect_ratio": "TEXT NOT NULL DEFAULT '16:9'",
+        "caption_position": "TEXT NOT NULL DEFAULT 'bottom'",
+        "bubble_position": "TEXT NOT NULL DEFAULT 'right'",
+        "artwork_path": "TEXT NOT NULL DEFAULT ''",
     },
     "relationships": {
         "direction": "TEXT NOT NULL DEFAULT 'forward'",
