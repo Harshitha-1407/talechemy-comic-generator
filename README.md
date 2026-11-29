@@ -39,6 +39,48 @@ To use the official brand mark, place your PNG at `flask_app/static/images/talec
 
 To use another database path, set `TALECHEMY_DATABASE`. Set `FLASK_SECRET_KEY` to a stable, private value when hosting beyond local development.
 
+## Deploy to Render
+
+The Flask app is the service to deploy; the Next.js project stays unchanged. The included `render.yaml` is a Render Blueprint pinned to the `main` branch, so deploy from `main` (or change `branch:` in the Blueprint to the branch you want).
+
+### Option A: Blueprint (recommended)
+
+1. Push this repo to GitHub.
+2. In Render, choose **New → Blueprint** and connect the repository.
+3. Select the `main` branch and apply the Blueprint. Render will create a Python web service with the correct build/start commands and health check.
+4. Add Cloudflare credentials in the Render dashboard as environment variables if you want live images; do not put them in Git.
+
+### Option B: Manual web service
+
+Use **New → Web Service → Python**:
+
+- **Branch:** `main`
+- **Root Directory:** repo root
+- **Build Command:** `pip install -r requirements.txt`
+- **Start Command:** `gunicorn --chdir flask_app server:app --bind 0.0.0.0:$PORT`
+- **Health Check Path:** `/api/health`
+
+Set these environment variables in Render (not in `.env`):
+
+```bash
+FLASK_ENV=production
+FLASK_DEBUG=0
+FLASK_SECRET_KEY=<generated-secret>
+IMAGE_PROVIDER=mock
+```
+
+For Cloudflare generation, change `IMAGE_PROVIDER` to `cloudflare` and add `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_FLUX_MODEL`, `CLOUDFLARE_FLUX_STEPS`, and `CLOUDFLARE_FALLBACK_TO_MOCK` in the Render dashboard. `.env` files are not used on Render.
+
+After deploy, check:
+
+```text
+https://<your-render-url>/api/health
+https://<your-render-url>/login
+https://<your-render-url>/api/generation/modes
+```
+
+Render's free plan has an ephemeral filesystem, so SQLite data, uploads, and generated PNGs reset on redeploy/restart. Set `TALECHEMY_DATABASE=/data/talechemy.sqlite3` with a paid persistent disk if you need database persistence; uploaded/generated image folders still need env overrides before they can live on that disk.
+
 ## Offline services
 
 Two swappable service layers own generation:
