@@ -229,30 +229,67 @@ def _draw_face(
 ) -> Image.Image:
     draw = ImageDraw.Draw(image)
     width, height = image.size
+    sx, sy = width / 360.0, height / 460.0
     camera_text = camera.lower()
+    if "close" in camera_text or "portrait" in camera_text:
+        zoom, y_shift = 1.08, 10
+    elif "low" in camera_text:
+        zoom, y_shift = 0.96, 22
+    elif "wide" in camera_text:
+        zoom, y_shift = 0.92, 2
+    else:
+        zoom, y_shift = 1.0, 8
+
+    def px(value: float) -> int:
+        return int(round((180 + (value - 180) * zoom) * sx))
+
+    def py(value: float) -> int:
+        return int(round((y_shift + 230 + (value - 230) * zoom) * sy))
+
+    def point(x: float, y: float) -> tuple[int, int]:
+        return px(x), py(y)
+
+    def box(x1: float, y1: float, x2: float, y2: float) -> tuple[int, int, int, int]:
+        return px(x1), py(y1), px(x2), py(y2)
+
+    def weight(value: float) -> int:
+        return max(1, int(round(value * (sx + sy) / 2)))
+
+    def polygon(points, fill: str, outline: str | None = None, stroke: float = 0) -> None:
+        draw.polygon([point(x, y) for x, y in points], fill=fill, outline=outline, width=weight(stroke) if outline else 1)
+
+    def ellipse(cx: float, cy: float, rx: float, ry: float, fill: str | None = None, outline: str | None = None, stroke: float = 0) -> None:
+        draw.ellipse(box(cx - rx, cy - ry, cx + rx, cy + ry), fill=fill, outline=outline, width=weight(stroke) if outline else 1)
+
+    def stroke(points, color: str, size: float, joint: str = "curve") -> None:
+        draw.line([point(x, y) for x, y in points], fill=color, width=weight(size), joint=joint)
+
     expression = str(visual.get("expression", "")).lower()
     face_shape = str(visual.get("facial_detail", "")).lower()
     accessories = str(visual.get("accessories", "")).lower()
     eye_shape = str(visual.get("eye_shape", "")).lower()
-    center_y = height // 2 + 30
-    head = min(width, height) // 4
-    if "close" in camera_text or "portrait" in camera_text:
-        head = int(head * 1.16)
-        center_y += 20
-    elif "low" in camera_text:
-        head = int(head * 0.94)
-        center_y += 45
-    cx, cy = width // 2, center_y
+    hair_style = str(visual.get("hairstyle", "")).lower()
+    outfit_text = str(visual.get("outfit", "")).lower()
+    bold = _style_name(art_style) in {
+        "ink & wash", "manga ink", "graphic novel", "woodcut folktale",
+    }
     palette = PALETTES.get(_style_name(art_style), PALETTES["watercolor storybook"])
     skin = _named_color(visual.get("skin_tone"), SKIN_TONES, "#D8A982")
     hair = _named_color(visual.get("hair_color"), HAIR_COLORS, "#744A35")
     eyes = _named_color(visual.get("eye_color"), EYE_COLORS, "#6B4A35")
     outfit = _named_color(visual.get("outfit"), OUTFIT_COLORS, palette[4])
+    outfit_body = _mix(outfit, palette[1], 0.22)
     ink = _mix(palette[4], "#1A1B26", 0.25)
+    outline_color = ink if bold else None
+    hair_bottom = 252 if "short" in str(visual.get("hair_length", "")).lower() else (
+        402 if "long" in str(visual.get("hair_length", "")).lower() and "waist" not in str(visual.get("hair_length", "")).lower() else (
+            448 if "waist" in str(visual.get("hair_length", "")).lower() or "flowing" in str(visual.get("hair_length", "")).lower() else 352
+        )
+    )
 
     # Quiet background motifs keep each character portrait distinct.
     rng = random.Random(_seed_for("portrait-motifs", {"visual": visual, "variant": variant, "camera": camera}))
-    for index in range(9):
+    for _ in range(9):
         mx = rng.randrange(40, width - 40)
         my = rng.randrange(40, height - 180)
         radius = rng.randrange(12, 38)
@@ -261,96 +298,191 @@ def _draw_face(
     if "moon" in lighting.lower() or "gloomy" in mood.lower():
         draw.ellipse((width - 160, 72, width - 80, 152), fill=_mix(palette[1], "#FFFFFF", 0.45))
 
-    # Hair mass and shoulders sit behind the face.
-    _hair_shape(draw, visual.get("hairstyle", ""), visual.get("hair_length", ""), hair, cx, cy, head)
-    draw.ellipse((cx - head * 2, cy + head, cx + head * 2, cy + head * 3), fill=_mix(outfit, palette[1], 0.25))
-    draw.rectangle((cx - head // 3, cy + head - 30, cx + head // 3, cy + head + 60), fill=skin)
-    draw.polygon(
-        [(cx - head // 2, cy + head - 6), (cx, cy + head + 46), (cx + head // 2, cy + head - 6)],
-        fill=_mix(outfit, "#FFFFFF", 0.16),
+    # Back hair sits behind the shoulders and torso.
+    ellipse(180, (110 + hair_bottom) / 2, 68, max(60, (hair_bottom - 110) / 2), hair)
+    polygon(
+        [(112, 160), (122, hair_bottom), (150, hair_bottom - 8), (210, hair_bottom - 8), (238, hair_bottom), (248, 160)],
+        hair,
     )
-    if "scarf" in visual.get("outfit", "").lower() or "cloak" in visual.get("outfit", "").lower():
-        draw.arc((cx - head, cy + head - 10, cx + head, cy + head + 110), 10, 170, fill=_mix(outfit, palette[2], 0.45), width=18)
+    stroke([(126, 136), (152, 108), (180, 92), (210, 108), (234, 136)], _mix(hair, "#FFFFFF", 0.28), 3)
 
-    # Face and ears.
-    draw.ellipse((cx - head, cy - head, cx + head, cy + head), fill=skin, outline=_mix(skin, ink, 0.3), width=3)
-    draw.ellipse((cx - head - 14, cy - 18, cx - head + 18, cy + 38), fill=skin)
-    draw.ellipse((cx + head - 18, cy - 18, cx + head + 14, cy + 38), fill=skin)
+    # Shoulders and outfit body.
+    polygon(
+        [(30, 460), (44, 360), (118, 322), (140, 312), (156, 316), (180, 340), (204, 316), (220, 312), (242, 322), (316, 360), (330, 460)],
+        outfit_body,
+        outline_color,
+        1.5 if bold else 0,
+    )
+    polygon([(52, 460), (60, 368), (122, 328), (138, 460)], _mix(outfit_body, "#000000", 0.08))
+    polygon([(308, 460), (300, 368), (238, 328), (222, 460)], _mix(outfit_body, "#FFFFFF", 0.08))
+    if "cloak" in outfit_text:
+        polygon([(30, 460), (38, 350), (112, 318), (142, 460)], _mix(outfit_body, "#000000", 0.1))
+        polygon([(330, 460), (322, 350), (248, 318), (218, 460)], _mix(outfit_body, "#FFFFFF", 0.09))
+    if "robe" in outfit_text:
+        polygon([(18, 460), (34, 344), (116, 318), (150, 460)], outfit_body)
+        polygon([(342, 460), (326, 344), (244, 318), (210, 460)], outfit_body)
 
-    # Eyes shaped by the saved eye option.
-    eye_y = cy - head // 5
-    eye_width = 29 if "wide" in eye_shape else 23
-    for side in (-1, 1):
-        ex = cx + side * head // 2
-        draw.ellipse((ex - eye_width, eye_y - 15, ex + eye_width, eye_y + 15), fill="#FFFFFF", outline=ink, width=2)
-        draw.ellipse((ex - 12, eye_y - 11, ex + 12, eye_y + 11), fill=eyes)
-        draw.ellipse((ex - 4, eye_y - 7, ex + 4, eye_y + 7), fill="#25232A")
-        draw.ellipse((ex - 5, eye_y - 7, ex - 1, eye_y - 3), fill="#FFFFFF")
-        if "sharp" in eye_shape or "hooded" in eye_shape:
-            draw.line((ex - eye_width, eye_y - 12, ex + eye_width, eye_y - 13), fill=hair, width=5)
+    # Neck bridges the jaw into the shoulder line before the collar is laid over it.
+    polygon(
+        [(154, 246), (154, 318), (157, 327), (160, 338), (168, 344), (180, 344), (192, 344), (200, 338), (203, 327), (206, 318), (206, 246)],
+        skin,
+        outline_color,
+        1.4 if bold else 0,
+    )
+    polygon([(154, 246), (154, 318), (157, 327), (160, 338), (168, 344), (180, 344), (180, 246)], _mix(skin, "#000000", 0.09))
+    polygon([(206, 246), (206, 318), (203, 327), (200, 338), (192, 344), (180, 344), (180, 246)], _mix(skin, "#000000", 0.11))
+    stroke([(167, 268), (166, 300), (168, 322), (172, 334)], _mix(skin, "#FFFFFF", 0.22), 5)
 
-    brow_y = eye_y - 34
-    for side in (-1, 1):
-        ex = cx + side * head // 2
-        if "stern" in expression or "resolute" in expression or "determined" in expression:
-            draw.line((ex - 28, brow_y + 9, ex + 26, brow_y - 7), fill=hair, width=6)
-        elif "melanch" in expression or "sad" in expression:
-            draw.line((ex - 26, brow_y - 4, ex + 24, brow_y + 10), fill=hair, width=5)
-        else:
-            draw.arc((ex - 28, brow_y - 8, ex + 28, brow_y + 16), 200, 340, fill=hair, width=5)
-    draw.line((cx, eye_y + 13, cx - 7, eye_y + head // 3), fill=_mix(skin, ink, 0.35), width=3)
-
-    if "smile" in expression or "warm" in expression or "joy" in expression:
-        draw.arc((cx - 30, cy + head // 3, cx + 30, cy + head // 2), 15, 165, fill="#9C5960", width=5)
-    elif "sad" in expression or "weep" in expression or "melanch" in expression:
-        draw.arc((cx - 30, cy + head // 2, cx + 30, cy + head // 3), 200, 340, fill="#9C5960", width=5)
+    # Collars sit over the base of the neck and the shoulder seams.
+    if "cloak" in outfit_text:
+        polygon([(112, 324), (132, 305), (156, 314), (180, 350), (204, 314), (228, 305), (248, 324), (226, 356), (206, 330), (180, 360), (154, 330), (134, 356)], outfit_body, outline_color, 1.6 if bold else 0)
+        stroke([(124, 320), (152, 306), (180, 300), (208, 306), (236, 320)], _mix(outfit, "#FFFFFF", 0.5), 3)
+    elif "dress" in outfit_text:
+        polygon([(132, 326), (150, 312), (162, 328), (180, 352), (198, 328), (210, 312), (228, 326), (216, 350), (198, 366), (180, 368), (162, 366), (144, 350)], outfit_body, outline_color, 1.6 if bold else 0)
+        stroke([(150, 320), (180, 356), (210, 320)], _mix(outfit, "#FFFFFF", 0.55), 3)
+    elif "scarf" in outfit_text:
+        polygon([(120, 320), (150, 306), (180, 302), (210, 306), (240, 320), (246, 350), (180, 370), (114, 350)], outfit_body, outline_color, 1.6 if bold else 0)
+        stroke([(132, 326), (180, 346), (228, 326)], _mix(outfit, "#FFFFFF", 0.5), 3)
+        polygon([(204, 346), (224, 430), (202, 434), (186, 356)], outfit_body, outline_color, 1.6 if bold else 0)
+    elif "robe" in outfit_text:
+        polygon([(110, 318), (140, 300), (160, 310), (180, 346), (200, 310), (220, 300), (250, 318), (232, 352), (208, 330), (180, 360), (152, 330), (128, 352)], outfit_body, outline_color, 1.6 if bold else 0)
+        stroke([(180, 350), (180, 446)], "#E6C37A", 3)
+    elif "tunic" in outfit_text:
+        polygon([(136, 322), (154, 312), (180, 306), (206, 312), (224, 322), (218, 348), (180, 364), (142, 348)], outfit_body, outline_color, 1.6 if bold else 0)
+        stroke([(148, 328), (180, 344), (212, 328)], _mix(outfit, "#FFFFFF", 0.5), 2.5)
     else:
-        draw.line((cx - 24, cy + head // 2, cx + 24, cy + head // 2), fill="#9C5960", width=4)
+        polygon([(120, 320), (158, 312), (180, 352), (151, 358)], outfit_body, outline_color, 1.6 if bold else 0)
+        polygon([(240, 320), (202, 312), (180, 352), (209, 358)], outfit_body, outline_color, 1.6 if bold else 0)
+        polygon([(158, 312), (180, 348), (202, 312), (194, 308), (180, 332), (166, 308)], "#FDF7EA", outline_color, 1.3 if bold else 0)
+        stroke([(180, 352), (180, 460)], _mix(outfit_body, "#000000", 0.35), 2)
+
+    # Ears first, then a tapered face so the chin meets the neck cleanly.
+    ellipse(106, 190, 13, 21, skin, outline_color, 1.4 if bold else 0)
+    ellipse(254, 190, 13, 21, skin, outline_color, 1.4 if bold else 0)
+    stroke([(101, 184), (108, 190), (103, 200)], _mix(skin, ink, 0.35), 2)
+    stroke([(259, 184), (252, 190), (257, 200)], _mix(skin, ink, 0.35), 2)
+    polygon(
+        [(180, 96), (206, 99), (228, 110), (245, 130), (252, 158), (252, 188), (246, 218), (230, 248), (204, 268), (180, 274), (156, 268), (130, 248), (114, 218), (108, 188), (108, 158), (115, 130), (132, 110), (154, 99)],
+        skin,
+        outline_color,
+        2 if bold else 0,
+    )
+    ellipse(148, 148, 24, 30, _mix(skin, "#FFFFFF", 0.14))
+    stroke([(150, 257), (180, 279), (210, 257)], _mix(skin, ink, 0.32), 3)
+
+    # Eyes stay anchored to a fixed facial grid regardless of the selected option.
+    eye_y = 188
+    eye_width = 15 if "wide" in eye_shape else 13
+    for side in (-1, 1):
+        ex = 180 + side * 32
+        if "round" in eye_shape:
+            ellipse(ex, eye_y, 13, 15, "#FFFFFF", outline_color or ink, 1.2)
+        elif "wide" in eye_shape:
+            ellipse(ex, eye_y, 15, 17, "#FFFFFF", outline_color or ink, 1.2)
+        elif "sharp" in eye_shape:
+            polygon([(ex - 18, 188), (ex - 9, 180), (ex + 9, 180), (ex + 18, 188), (ex + 9, 198), (ex - 9, 198)], "#FFFFFF", outline_color or ink, 1.2)
+        elif "hooded" in eye_shape:
+            polygon([(ex - 17, 190), (ex, 178), (ex + 17, 190), (ex, 202)], "#FFFFFF", outline_color or ink, 1.2)
+            stroke([(ex - 18, 186), (ex, 172), (ex + 18, 186)], hair, 5)
+        else:
+            polygon([(ex - 17, 188), (ex, 176), (ex + 17, 188), (ex, 201)], "#FFFFFF", outline_color or ink, 1.2)
+        iris_radius = 7.5 if "wide" in eye_shape else 6.5
+        ellipse(ex, eye_y + 1, iris_radius, iris_radius, eyes)
+        ellipse(ex, eye_y + 1, 2.8, 2.8, "#25232A")
+        ellipse(ex - 3, eye_y - 3, 1.8, 1.8, "#FFFFFF")
+
+    # Brows, nose, and mouth move with expression but stay on the same grid.
+    if "resolute" in expression or "stern" in expression:
+        stroke([(132, 162), (148, 160), (164, 158)], hair, 6)
+        stroke([(196, 158), (212, 160), (228, 162)], hair, 6)
+    elif "melanch" in expression or "sad" in expression:
+        stroke([(132, 156), (148, 159), (164, 163)], hair, 5)
+        stroke([(196, 163), (212, 159), (228, 156)], hair, 5)
+    elif "curious" in expression:
+        stroke([(132, 158), (148, 150), (164, 157)], hair, 6)
+        stroke([(196, 157), (212, 150), (228, 158)], hair, 6)
+    else:
+        stroke([(132, 163), (148, 157), (164, 162)], hair, 5)
+        stroke([(196, 162), (212, 157), (228, 163)], hair, 5)
+    stroke([(178, 202), (173, 218), (180, 225), (187, 218)], _mix(skin, ink, 0.38), 2)
+    if "smile" in expression or "warm" in expression or "joy" in expression:
+        stroke([(162, 245), (170, 252), (180, 256), (190, 252), (198, 245)], "#9C5960", 3)
+    elif "sad" in expression or "weep" in expression or "melanch" in expression:
+        stroke([(166, 255), (174, 249), (180, 247), (188, 249), (194, 255)], "#9C5960", 3)
+    elif "curious" in expression:
+        ellipse(180, 250, 6, 8, "#9C5960")
+    else:
+        stroke([(166, 250), (180, 252), (194, 250)], "#9C5960", 3)
 
     if "scar" in face_shape:
-        draw.line((cx + head // 2 + 18, eye_y + 8, cx + head // 2 + 32, eye_y + 45), fill="#B77B72", width=3)
+        stroke([(218, 202), (222, 214), (226, 226)], "#B77B72", 3)
+        stroke([(214, 209), (222, 205)], "#B77B72", 2)
+        stroke([(222, 216), (230, 212)], "#B77B72", 2)
     if "freckle" in face_shape:
-        for dx, dy in ((-40, 26), (-28, 34), (32, 26), (44, 34)):
-            draw.ellipse((cx + dx, cy + dy, cx + dx + 4, cy + dy + 4), fill="#A06F5C")
+        for dx, dy in ((-50, 28), (-42, 34), (-54, 37), (42, 28), (50, 34), (54, 37)):
+            ellipse(180 + dx, 186 + dy, 2, 2, "#A06F5C")
     if "beauty" in face_shape:
-        draw.ellipse((cx + head // 2 + 18, cy + head // 4, cx + head // 2 + 24, cy + head // 4 + 6), fill="#5C3F3A")
+        ellipse(218, 232, 3.2, 3.2, "#5C3F3A")
+    if "cheek" in face_shape or "sharp" in face_shape:
+        polygon([(118, 212), (138, 228), (156, 230), (138, 238), (122, 228)], _mix(skin, "#000000", 0.08))
+        polygon([(242, 212), (222, 228), (204, 230), (222, 238), (238, 228)], _mix(skin, "#000000", 0.08))
 
+    # Front hair frames the face without shifting the feature grid.
+    if "buzz" in hair_style or "shaved" in hair_style:
+        polygon([(112, 158), (116, 122), (132, 100), (156, 92), (180, 92), (204, 92), (228, 100), (244, 122), (248, 158), (232, 142), (214, 132), (198, 128), (185, 145), (164, 150), (142, 142), (128, 138), (118, 146)], hair, outline_color, 1.4 if bold else 0)
+    else:
+        polygon([(104, 164), (108, 126), (120, 102), (142, 86), (166, 80), (180, 78), (198, 82), (222, 94), (242, 116), (252, 142), (256, 164), (238, 145), (220, 132), (202, 126), (188, 150), (160, 158), (137, 144), (123, 139), (112, 151)], hair, outline_color, 1.4 if bold else 0)
+        if "braid" in hair_style:
+            stroke([(250, 146), (268, 180), (262, hair_bottom - 30), (254, hair_bottom)], hair, 17)
+            for index in range(4):
+                by = 158 + index * 25
+                ellipse(263 - index * 2, by, 11, 9, hair, "#FFFFFF", 1)
+        elif "bob" in hair_style:
+            polygon([(104, 166), (108, 118), (136, 88), (180, 86), (224, 88), (252, 118), (256, 166), (252, min(hair_bottom, 228)), (240, 210), (234, 176), (214, 158), (194, 148), (176, 148), (150, 148), (128, 160), (118, 178), (110, 212), (104, 222)], hair, outline_color, 1.4 if bold else 0)
+            stroke([(116, 166), (148, 130), (180, 130), (212, 130), (244, 166)], _mix(hair, "#FFFFFF", 0.28), 3)
+        elif "ponytail" in hair_style:
+            polygon([(248, 116), (275, 132), (282, 168), (268, hair_bottom - 8), (258, hair_bottom + 4), (244, hair_bottom - 6), (242, hair_bottom - 20), (252, 174), (250, 142), (240, 124)], hair, outline_color, 1.4 if bold else 0)
+            ellipse(250, 122, 11, 11, hair, "#E6C37A", 2)
+            stroke([(122, 138), (164, 104), (206, 126)], _mix(hair, "#FFFFFF", 0.28), 3)
+        elif "curl" in hair_style:
+            for cx, cy, radius in ((120, 130, 18), (146, 108, 18), (176, 98, 19), (208, 108, 18), (238, 130, 18), (112, 164, 17), (248, 164, 17)):
+                ellipse(cx, cy, radius, radius, hair)
+            stroke([(128, 156), (180, 130), (232, 156)], _mix(hair, "#FFFFFF", 0.25), 3)
+        else:
+            stroke([(104, 158), (96, 190), (100, hair_bottom - 16), (108, hair_bottom + 6), (99, hair_bottom + 12)], hair, 15)
+            stroke([(256, 158), (264, 190), (260, hair_bottom - 16), (252, hair_bottom + 6), (261, hair_bottom + 12)], hair, 15)
+            stroke([(132, 120), (161, 101), (193, 112)], _mix(hair, "#FFFFFF", 0.3), 4)
+
+    # Accessories follow the collar and eye grid.
     if "glasses" in accessories:
         for side in (-1, 1):
-            ex = cx + side * head // 2
-            draw.ellipse((ex - 38, eye_y - 23, ex + 38, eye_y + 23), outline=ink, width=4)
-        draw.line((cx - head // 2 + 38, eye_y, cx + head // 2 - 38, eye_y), fill=ink, width=4)
+            ex = 180 + side * 32
+            ellipse(ex, 188, 22, 22, outline=ink, stroke=3.4)
+        stroke([(170, 186), (180, 180), (190, 186)], ink, 3.4)
+        stroke([(126, 185), (105, 181)], ink, 3.4)
+        stroke([(234, 185), (255, 181)], ink, 3.4)
     if "compass" in accessories:
-        ax, ay = cx - head // 2 - 26, cy + head + 58
-        draw.ellipse((ax - 20, ay - 20, ax + 20, ay + 20), fill="#D8B26B", outline="#7B6135", width=3)
-        draw.line((ax, ay - 12, ax + 7, ay + 8), fill="#9B4F45", width=4)
-    if "locket" in accessories:
-        draw.line((cx, cy + head + 34, cx, cy + head + 78), fill="#C8A85D", width=3)
-        draw.ellipse((cx - 14, cy + head + 74, cx + 14, cy + head + 102), fill="#E6C37A", outline="#8A6D3F", width=3)
+        ellipse(142, 366, 17, 17, "#D8B26B", "#7B6135", 2.5)
+        ellipse(142, 366, 11, 11, "#FFF7DF", "#7B6135", 1.2)
+        polygon([(142, 357), (146, 366), (142, 375), (138, 366)], "#9B4F45")
     if "star" in accessories:
-        sx, sy = cx + head // 2 + 28, cy + head + 18
-        draw.polygon([(sx, sy - 16), (sx + 5, sy - 4), (sx + 18, sy - 4), (sx + 8, sy + 5), (sx + 12, sy + 18), (sx, sy + 9), (sx - 12, sy + 18), (sx - 8, sy + 5), (sx - 18, sy - 4), (sx - 5, sy - 4)], fill="#E6C37A")
-
-    # Front hair framing keeps the selected hairstyle visible over the face.
-    front = str(visual.get("hairstyle", "")).lower()
-    draw.arc((cx - head, cy - head - 14, cx + head, cy + head // 2), 195, 345, fill=hair, width=22)
-    if "braid" in front:
-        for index in range(4):
-            by = cy + head + index * 42
-            draw.ellipse((cx + head - 34, by, cx + head + 34, by + 48), fill=hair, outline=_mix(hair, "#FFFFFF", 0.18), width=2)
-    if "ponytail" in front:
-        draw.ellipse((cx + head - 10, cy - head - 20, cx + head + 78, cy + head + 86), fill=hair)
-    if "curl" in front or "wave" in front:
-        for offset in (-72, 72):
-            draw.ellipse((cx + offset - 28, cy - head + 18, cx + offset + 28, cy + head // 2), fill=hair)
+        polygon([(224, 350), (229, 362), (242, 362), (232, 370), (236, 383), (224, 375), (212, 383), (216, 370), (206, 362), (219, 362)], "#E6C37A", "#8A6D3F", 1.5)
+    if "locket" in accessories:
+        stroke([(152, 318), (180, 346), (208, 318)], "#C9CDD4", 3)
+        stroke([(180, 336), (180, 356)], "#C9CDD4", 3)
+        ellipse(180, 364, 10, 10, "#E6E9EE", "#8D939F", 2)
+    if "satchel" in accessories or "bag" in accessories:
+        stroke([(118, 330), (246, 438)], "#7B5A46", 9)
+        polygon([(222, 408), (272, 408), (282, 452), (212, 452)], "#8B6048", "#5F4234", 2)
+        stroke([(226, 424), (248, 436), (270, 424)], "#D8B26B", 3)
 
     # Mood and lighting overlays are applied last so they read as art direction.
-    if "gloomy" in mood.lower() or "melanch" in mood.lower() or "tense" in mood.lower():
-        image = Image.alpha_composite(image.convert("RGBA"), Image.new("RGBA", image.size, (40, 38, 65, 42))).convert("RGB")
-    if "warm" in lighting.lower() or "golden" in lighting.lower() or "candle" in lighting.lower():
-        image = Image.alpha_composite(image.convert("RGBA"), Image.new("RGBA", image.size, (255, 190, 120, 36))).convert("RGB")
+    if "gloomy" in mood.lower() or "melanch" in mood.lower() or "tense" in mood.lower() or "mysterious" in mood.lower():
+        image = Image.alpha_composite(image.convert("RGBA"), Image.new("RGBA", image.size, (40, 38, 65, 30))).convert("RGB")
+    if "warm" in lighting.lower() or "golden" in lighting.lower() or "candle" in lighting.lower() or "warm" in mood.lower() or "hopeful" in mood.lower():
+        image = Image.alpha_composite(image.convert("RGBA"), Image.new("RGBA", image.size, (255, 190, 120, 26))).convert("RGB")
     if "cool" in lighting.lower() or "moon" in lighting.lower():
-        image = Image.alpha_composite(image.convert("RGBA"), Image.new("RGBA", image.size, (150, 200, 255, 36))).convert("RGB")
+        image = Image.alpha_composite(image.convert("RGBA"), Image.new("RGBA", image.size, (150, 200, 255, 26))).convert("RGB")
     return image
 
 

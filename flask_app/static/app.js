@@ -302,57 +302,367 @@ function optionColor(options, name, fallback) {
 function outfitColor(outfit) {
   if (outfit === 'Travel cloak') return '#555f78'
   if (outfit === 'Market dress') return '#b46f78'
+  if (outfit === 'Layered scarf') return '#8a6b9c'
+  if (outfit === 'Ceremonial robe') return '#d2a45c'
+  if (outfit === 'Simple tunic') return '#8b9a86'
   return '#6c7160'
 }
 
-function characterPortraitSvg(visual, name) {
+function portraitStyle(visual) {
+  const style = visual.art_style || 'Watercolor storybook'
+  const bold = ['Ink & wash', 'Manga ink', 'Graphic novel', 'Woodcut folktale'].includes(style)
+  const backgrounds = {
+    'Ink & wash': ['#d7d4e1', '#c2c7d2'],
+    'Soft pastel': ['#f4e6f2', '#ffe6d5'],
+    'Manga ink': ['#eceaf2', '#d9dce6'],
+    'Graphic novel': ['#dcd8eb', '#b9d8dc'],
+    'Dreamlike surrealism': ['#e5dcff', '#ffd0e4'],
+    'Cinematic realism': ['#cfd8e4', '#e8d6c6'],
+    'Pixel art': ['#d8d0f0', '#ffd7bc'],
+    'Woodcut folktale': ['#e6d7bb', '#c9d9c4'],
+  }
+  const [backgroundA, backgroundB] = backgrounds[style] || ['#e0d7ff', '#ffd8be']
+  return {
+    backgroundA,
+    backgroundB,
+    line: bold ? '#3d3b50' : '#6b5b6b',
+    ink: bold ? '#3d3b50' : 'none',
+    bold,
+  }
+}
+
+function portraitHairBottom(length) {
+  if (length === 'Short') return 252
+  if (length === 'Long') return 402
+  if (length === 'Waist length' || length === 'Flowing') return 448
+  return 352
+}
+
+function portraitSvgShape(shape) {
+  const attrs = []
+  if (shape.type === 'path') attrs.push(`d="${shape.d}"`)
+  if (shape.type === 'circle') attrs.push(`cx="${shape.cx}" cy="${shape.cy}" r="${shape.r}"`)
+  if (shape.type === 'ellipse') attrs.push(`cx="${shape.cx}" cy="${shape.cy}" rx="${shape.rx}" ry="${shape.ry}"`)
+  if (shape.type === 'line') attrs.push(`x1="${shape.x1}" y1="${shape.y1}" x2="${shape.x2}" y2="${shape.y2}"`)
+  if (shape.type === 'rect') attrs.push(`x="${shape.x}" y="${shape.y}" width="${shape.width}" height="${shape.height}"`)
+  attrs.push(`fill="${shape.fill || 'none'}"`)
+  if (shape.stroke) attrs.push(`stroke="${shape.stroke}"`, `stroke-width="${shape.width || 1}"`)
+  if (shape.cap) attrs.push(`stroke-linecap="${shape.cap}"`)
+  if (shape.join) attrs.push(`stroke-linejoin="${shape.join}"`)
+  if (shape.opacity != null) attrs.push(`opacity="${shape.opacity}"`)
+  if (shape.role) attrs.push(`data-role="${shape.role}"`)
+  if (shape.transform) attrs.push(`transform="${shape.transform}"`)
+  return `<${shape.type} ${attrs.join(' ')}/>`
+}
+
+function paintPortraitShapes(context, groups) {
+  groups.forEach((group) => {
+    group.shapes.forEach((shape) => {
+      context.save()
+      context.globalAlpha = shape.opacity == null ? 1 : shape.opacity
+      if (shape.transform) {
+        const match = /rotate\(([-\d.]+) ([-\d.]+) ([-\d.]+)\)/.exec(shape.transform)
+        if (match) {
+          const angle = Number(match[1]) * Math.PI / 180
+          const px = Number(match[2])
+          const py = Number(match[3])
+          context.translate(px, py)
+          context.rotate(angle)
+          context.translate(-px, -py)
+        }
+      }
+      let path
+      if (shape.type === 'path') {
+        path = new Path2D(shape.d)
+      } else if (shape.type === 'circle') {
+        path = new Path2D(); path.arc(shape.cx, shape.cy, shape.r, 0, Math.PI * 2)
+      } else if (shape.type === 'ellipse') {
+        path = new Path2D(); path.ellipse(shape.cx, shape.cy, shape.rx, shape.ry, shape.rotation || 0, 0, Math.PI * 2)
+      } else if (shape.type === 'line') {
+        path = new Path2D(); path.moveTo(shape.x1, shape.y1); path.lineTo(shape.x2, shape.y2)
+      } else {
+        path = new Path2D(); path.rect(shape.x, shape.y, shape.width, shape.height)
+      }
+      if (shape.fill && shape.fill !== 'none') {
+        context.fillStyle = shape.fill
+        context.fill(path)
+      }
+      if (shape.stroke) {
+        context.strokeStyle = shape.stroke
+        context.lineWidth = shape.width || 1
+        context.lineCap = shape.cap || 'butt'
+        context.lineJoin = shape.join || 'miter'
+        context.stroke(path)
+      }
+      context.restore()
+    })
+  })
+}
+
+function portraitEyeShapes(cx, eye, hair, style, visual, rolePrefix = '') {
+  const cy = 188
+  const lineWidth = style.bold ? 2.2 : 1.2
+  const shapes = []
+  if (visual.eye_shape === 'Round') {
+    shapes.push({ type: 'ellipse', cx, cy, rx: 13, ry: 15, fill: '#fffdf5', stroke: style.line, width: lineWidth })
+  } else if (visual.eye_shape === 'Wide') {
+    shapes.push({ type: 'ellipse', cx, cy, rx: 15, ry: 17, fill: '#fffdf5', stroke: style.line, width: lineWidth })
+  } else if (visual.eye_shape === 'Sharp') {
+    shapes.push({ type: 'path', d: `M${cx - 18} 188 L${cx - 9} 180 L${cx + 9} 180 L${cx + 18} 188 L${cx + 9} 198 L${cx - 9} 198 Z`, fill: '#fffdf5', stroke: style.line, width: lineWidth, join: 'round' })
+  } else if (visual.eye_shape === 'Hooded') {
+    shapes.push({ type: 'path', d: `M${cx - 17} 190 Q${cx} 178 ${cx + 17} 190 Q${cx} 202 ${cx - 17} 190 Z`, fill: '#fffdf5', stroke: style.line, width: lineWidth })
+    shapes.push({ type: 'path', d: `M${cx - 18} 186 Q${cx} 172 ${cx + 18} 186`, stroke: hair, width: 5, cap: 'round' })
+  } else {
+    shapes.push({ type: 'path', d: `M${cx - 17} 188 Q${cx} 176 ${cx + 17} 188 Q${cx} 201 ${cx - 17} 188 Z`, fill: '#fffdf5', stroke: style.line, width: lineWidth })
+  }
+  const iris = visual.eye_shape === 'Wide' ? 7.5 : 6.5
+  shapes.push({ type: 'circle', cx, cy: cy + 1, r: iris, fill: eye })
+  shapes.push({ type: 'circle', cx, cy: cy + 1, r: 2.8, fill: '#1a1b26' })
+  shapes.push({ type: 'circle', cx: cx - 3, cy: cy - 3, r: 1.8, fill: '#ffffff', opacity: 0.9 })
+  if (rolePrefix) {
+    shapes[0] = { ...shapes[0], role: `${rolePrefix}-eye` }
+    shapes[3] = { ...shapes[3], role: `${rolePrefix}-iris` }
+  }
+  return shapes
+}
+
+function portraitExpressionShapes(visual, hair) {
+  const shapes = []
+  if (visual.expression === 'Curious') {
+    shapes.push({ type: 'path', d: 'M132 158 Q148 149 164 157', stroke: hair, width: 6, cap: 'round' })
+    shapes.push({ type: 'path', d: 'M196 157 Q212 149 228 158', stroke: hair, width: 6, cap: 'round' })
+    shapes.push({ type: 'ellipse', cx: 180, cy: 250, rx: 6, ry: 8, fill: '#8c5b5b' })
+  } else if (visual.expression === 'Resolute' || visual.expression === 'Stern') {
+    shapes.push({ type: 'line', x1: 132, y1: 162, x2: 164, y2: 158, stroke: hair, width: 6, cap: 'round' })
+    shapes.push({ type: 'line', x1: 196, y1: 158, x2: 228, y2: 162, stroke: hair, width: 6, cap: 'round' })
+    shapes.push({ type: 'line', x1: 166, y1: 250, x2: 194, y2: 250, stroke: '#8c5b5b', width: 3, cap: 'round' })
+  } else if (visual.expression === 'Melancholy') {
+    shapes.push({ type: 'line', x1: 132, y1: 156, x2: 164, y2: 163, stroke: hair, width: 5, cap: 'round' })
+    shapes.push({ type: 'line', x1: 196, y1: 163, x2: 228, y2: 156, stroke: hair, width: 5, cap: 'round' })
+    shapes.push({ type: 'path', d: 'M166 255 Q180 244 194 255', stroke: '#8c5b5b', width: 3, cap: 'round' })
+  } else if (visual.expression === 'Warm smile') {
+    shapes.push({ type: 'path', d: 'M132 161 Q148 153 164 160', stroke: hair, width: 5, cap: 'round' })
+    shapes.push({ type: 'path', d: 'M196 160 Q212 153 228 161', stroke: hair, width: 5, cap: 'round' })
+    shapes.push({ type: 'path', d: 'M162 245 Q180 260 198 245', stroke: '#8c5b5b', width: 3, cap: 'round' })
+  } else {
+    shapes.push({ type: 'path', d: 'M132 163 Q148 157 164 162', stroke: hair, width: 5, cap: 'round' })
+    shapes.push({ type: 'path', d: 'M196 162 Q212 157 228 163', stroke: hair, width: 5, cap: 'round' })
+    shapes.push({ type: 'path', d: 'M166 248 Q180 255 194 248', stroke: '#8c5b5b', width: 3, cap: 'round' })
+  }
+  return shapes
+}
+
+function portraitDetailShapes(visual) {
+  if (visual.facial_detail === 'Soft freckles') {
+    return [[130, 214, 2.1], [138, 220, 1.7], [126, 223, 1.5], [230, 214, 2.1], [222, 220, 1.7], [234, 223, 1.5]].map(([cx, cy, r]) => ({ type: 'circle', cx, cy, r, fill: '#7a5147', opacity: 0.68 }))
+  }
+  if (visual.facial_detail === 'Beauty mark') return [{ type: 'circle', cx: 218, cy: 232, r: 3.2, fill: '#5c3f3a', opacity: 0.85 }]
+  if (visual.facial_detail === 'Small scar') {
+    return [
+      { type: 'line', x1: 218, y1: 202, x2: 226, y2: 226, stroke: '#b77b72', width: 3, cap: 'round' },
+      { type: 'line', x1: 214, y1: 209, x2: 222, y2: 205, stroke: '#b77b72', width: 2, cap: 'round' },
+      { type: 'line', x1: 222, y1: 216, x2: 230, y2: 212, stroke: '#b77b72', width: 2, cap: 'round' },
+    ]
+  }
+  if (visual.facial_detail === 'Sharp cheekbones') {
+    return [
+      { type: 'path', d: 'M118 212 Q138 228 156 230 Q138 238 122 228 Z', fill: '#000000', opacity: 0.07 },
+      { type: 'path', d: 'M242 212 Q222 228 204 230 Q222 238 238 228 Z', fill: '#000000', opacity: 0.07 },
+    ]
+  }
+  return []
+}
+
+function portraitCollarShapes(visual, clothing, style) {
+  const outline = style.bold ? { stroke: style.line, width: 1.6 } : {}
+  if (visual.outfit === 'Travel cloak') {
+    return [
+      { type: 'path', d: 'M112 324 Q132 298 156 314 L180 350 L204 314 Q228 298 248 324 L226 356 Q206 326 180 360 Q154 326 134 356 Z', fill: clothing, ...outline, join: 'round' },
+      { type: 'path', d: 'M124 320 Q180 294 236 320', stroke: '#fff5e8', width: 3, opacity: 0.55, cap: 'round' },
+    ]
+  }
+  if (visual.outfit === 'Market dress') {
+    return [
+      { type: 'path', d: 'M132 326 Q150 312 162 328 L180 352 L198 328 Q210 312 228 326 L216 350 Q198 366 180 368 Q162 366 144 350 Z', fill: clothing, ...outline, join: 'round' },
+      { type: 'path', d: 'M150 320 L180 356 L210 320', stroke: '#fff5e8', width: 3, opacity: 0.65, cap: 'round' },
+    ]
+  }
+  if (visual.outfit === 'Layered scarf') {
+    return [
+      { type: 'path', d: 'M120 320 Q180 296 240 320 L246 350 Q180 374 114 350 Z', fill: clothing, ...outline, join: 'round' },
+      { type: 'path', d: 'M132 326 Q180 346 228 326', stroke: '#fff5e8', width: 3, opacity: 0.55, cap: 'round' },
+      { type: 'path', d: 'M204 346 L224 430 L202 434 L186 356 Z', fill: clothing, opacity: 0.92, ...outline, join: 'round' },
+    ]
+  }
+  if (visual.outfit === 'Ceremonial robe') {
+    return [
+      { type: 'path', d: 'M110 318 Q140 296 160 310 L180 346 L200 310 Q220 296 250 318 L232 352 Q208 326 180 360 Q152 326 128 352 Z', fill: clothing, ...outline, join: 'round' },
+      { type: 'line', x1: 180, y1: 350, x2: 180, y2: 446, stroke: '#e6c37a', width: 3, opacity: 0.8 },
+    ]
+  }
+  if (visual.outfit === 'Simple tunic') {
+    return [
+      { type: 'path', d: 'M136 322 Q180 304 224 322 L218 348 Q180 366 142 348 Z', fill: clothing, ...outline, join: 'round' },
+      { type: 'path', d: 'M148 328 Q180 344 212 328', stroke: '#fff5e8', width: 2.5, opacity: 0.5, cap: 'round' },
+    ]
+  }
+  return [
+    { type: 'path', d: 'M120 320 L158 312 L180 352 L151 358 Z', fill: clothing, ...outline, join: 'round' },
+    { type: 'path', d: 'M240 320 L202 312 L180 352 L209 358 Z', fill: clothing, ...outline, join: 'round' },
+    { type: 'path', d: 'M158 312 L180 348 L202 312 L194 308 L180 332 L166 308 Z', fill: '#fdf7ea', opacity: 0.86, ...outline, join: 'round' },
+    { type: 'line', x1: 180, y1: 352, x2: 180, y2: 460, stroke: '#3d4039', width: 2, opacity: 0.35 },
+  ]
+}
+
+function portraitFrontHairShapes(visual, hair, style, hairBottom) {
+  const sideEnd = hairBottom >= 380 ? 282 : hairBottom >= 330 ? 250 : 216
+  const shapes = []
+  if (visual.hairstyle === 'Buzzed') {
+    shapes.push({ type: 'path', d: 'M112 158 C116 112 145 94 180 94 C215 94 244 112 248 158 C232 142 214 132 198 128 C185 145 164 150 142 142 C128 138 118 146 112 158 Z', fill: hair, role: 'front-hair-mass', ...(style.bold ? { stroke: style.line, width: 1.5 } : {}) })
+    return shapes
+  }
+  shapes.push({ type: 'path', d: 'M104 164 C110 106 145 80 180 80 C219 80 250 108 256 164 C238 145 220 132 202 126 C188 150 160 158 137 144 C123 139 112 151 104 164 Z', fill: hair, ...(style.bold ? { stroke: style.line, width: 1.5 } : {}) })
+  if (visual.hairstyle === 'Soft braid') {
+    shapes.push({ type: 'path', d: `M250 146 C272 176 270 ${sideEnd - 30} 256 ${sideEnd}`, stroke: hair, width: 17, cap: 'round' })
+    for (let index = 0; index < 4; index += 1) {
+      const by = 158 + index * 25
+      shapes.push({ type: 'ellipse', cx: 263 - index * 2, cy: by, rx: 11, ry: 9, fill: hair, stroke: '#ffffff', width: 1.2, opacity: 0.94, transform: `rotate(${index % 2 ? 18 : -18} ${263 - index * 2} ${by})` })
+    }
+  } else if (visual.hairstyle === 'Tucked bob') {
+    shapes.push({ type: 'path', d: `M104 166 C104 116 136 86 180 86 C224 86 256 116 256 166 L252 ${Math.min(sideEnd, 228)} C240 210 236 190 234 176 C214 158 194 148 176 148 C150 148 128 160 118 178 C116 196 110 212 104 222 Z`, fill: hair })
+    shapes.push({ type: 'path', d: 'M116 166 Q148 130 180 130 Q212 130 244 166', stroke: '#ffffff', width: 3, opacity: 0.3, cap: 'round' })
+  } else if (visual.hairstyle === 'High ponytail') {
+    shapes.push({ type: 'path', d: `M248 116 C275 132 282 168 268 ${sideEnd - 8} C258 ${sideEnd + 4} 244 ${sideEnd - 6} 242 ${sideEnd - 20} C252 174 250 142 240 124 Z`, fill: hair })
+    shapes.push({ type: 'circle', cx: 250, cy: 122, r: 11, fill: hair, stroke: '#e6c37a', width: 2 })
+    shapes.push({ type: 'path', d: 'M122 138 Q164 104 206 126', stroke: '#ffffff', width: 3.5, opacity: 0.28, cap: 'round' })
+  } else if (visual.hairstyle === 'Tight curls') {
+    for (const [cx, cy, r] of [[120, 130, 18], [146, 108, 18], [176, 98, 19], [208, 108, 18], [238, 130, 18], [112, 164, 17], [248, 164, 17]]) {
+      shapes.push({ type: 'circle', cx, cy, r, fill: hair })
+    }
+    shapes.push({ type: 'path', d: 'M128 156 Q180 130 232 156', stroke: '#ffffff', width: 3, opacity: 0.22, cap: 'round' })
+  } else {
+    shapes.push({ type: 'path', d: `M104 158 Q91 190 100 ${sideEnd - 16} Q108 ${sideEnd + 6} 99 ${sideEnd + 12}`, stroke: hair, width: 15, cap: 'round' })
+    shapes.push({ type: 'path', d: `M256 158 Q269 190 260 ${sideEnd - 16} Q252 ${sideEnd + 6} 261 ${sideEnd + 12}`, stroke: hair, width: 15, cap: 'round' })
+    shapes.push({ type: 'path', d: 'M132 120 Q161 101 193 112', stroke: '#ffffff', width: 4, opacity: 0.26, cap: 'round' })
+  }
+  if (shapes[0]) shapes[0] = { ...shapes[0], role: 'front-hair-mass' }
+  return shapes
+}
+
+function portraitAccessoryShapes(visual, style) {
+  const shapes = []
+  const accessories = Array.isArray(visual.accessories) ? visual.accessories : []
+  if (accessories.includes('Round glasses')) {
+    shapes.push({ type: 'circle', cx: 148, cy: 188, r: 22, stroke: '#4a3b50', width: 3.4, opacity: 0.92 })
+    shapes.push({ type: 'circle', cx: 212, cy: 188, r: 22, stroke: '#4a3b50', width: 3.4, opacity: 0.92 })
+    shapes.push({ type: 'path', d: 'M170 186 Q180 180 190 186', stroke: '#4a3b50', width: 3.4, cap: 'round' })
+    shapes.push({ type: 'line', x1: 126, y1: 185, x2: 105, y2: 181, stroke: '#4a3b50', width: 3.4 })
+    shapes.push({ type: 'line', x1: 234, y1: 185, x2: 255, y2: 181, stroke: '#4a3b50', width: 3.4 })
+  }
+  if (accessories.includes('Star pin')) {
+    shapes.push({ type: 'path', d: 'M224 350 L229 362 L242 362 L232 370 L236 383 L224 375 L212 383 L216 370 L206 362 L219 362 Z', fill: '#e6c37a', stroke: '#8a6d3f', width: 1.5, join: 'round' })
+  }
+  if (accessories.includes('Brass compass')) {
+    shapes.push({ type: 'circle', cx: 142, cy: 366, r: 17, fill: '#d8b26b', stroke: '#7b6135', width: 2.5 })
+    shapes.push({ type: 'circle', cx: 142, cy: 366, r: 11, fill: '#fff7df', stroke: '#7b6135', width: 1.2 })
+    shapes.push({ type: 'path', d: 'M142 357 L146 366 L142 375 L138 366 Z', fill: '#9b4f45' })
+  }
+  if (accessories.includes('Silver locket')) {
+    shapes.push({ type: 'path', d: 'M152 318 Q180 346 208 318', stroke: '#c9cdd4', width: 3, cap: 'round' })
+    shapes.push({ type: 'line', x1: 180, y1: 336, x2: 180, y2: 356, stroke: '#c9cdd4', width: 3 })
+    shapes.push({ type: 'circle', cx: 180, cy: 364, r: 10, fill: '#e6e9ee', stroke: '#8d939f', width: 2 })
+  }
+  if (accessories.includes('Leather satchel')) {
+    shapes.push({ type: 'path', d: 'M118 330 L246 438', stroke: '#7b5a46', width: 9, cap: 'round' })
+    shapes.push({ type: 'path', d: 'M222 408 L272 408 L282 452 L212 452 Z', fill: '#8b6048', stroke: '#5f4234', width: 2, join: 'round' })
+    shapes.push({ type: 'path', d: 'M226 424 Q248 436 270 424', stroke: '#d8b26b', width: 3, cap: 'round' })
+  }
+  return shapes
+}
+
+function buildPortraitShapes(visual) {
   const v = mergedVisual(visual)
+  const style = portraitStyle(v)
   const hair = optionColor(VISUAL_OPTIONS.hair_color, v.hair_color, '#4b352e')
   const eye = optionColor(VISUAL_OPTIONS.eye_color, v.eye_color, '#71816b')
   const skin = optionColor(VISUAL_OPTIONS.skin_tone, v.skin_tone, '#a86f55')
   const clothing = outfitColor(v.outfit)
-  const accessories = Array.isArray(v.accessories) ? v.accessories : []
-  const hairBottom = v.hair_length === 'Long' ? 408 : v.hair_length === 'Short' ? 248 : 326
-  const isInk = v.art_style === 'Ink & wash'
-  const isPastel = v.art_style === 'Soft pastel'
-  const backgroundA = isInk ? '#d7d4e1' : isPastel ? '#f4e6f2' : '#e0d7ff'
-  const backgroundB = isInk ? '#c2c7d2' : isPastel ? '#ffe6d5' : '#ffd8be'
-  const line = isInk ? '#4a3b50' : '#6b5b6b'
+  const hairBottom = portraitHairBottom(v.hair_length)
+  const groups = []
+
+  groups.push({ name: 'background-art', shapes: [
+    { type: 'circle', cx: 64, cy: 72, r: 58, fill: '#ffffff', opacity: style.bold ? 0.14 : 0.26 },
+    { type: 'circle', cx: 306, cy: 118, r: 80, fill: '#ffffff', opacity: style.bold ? 0.08 : 0.16 },
+  ] })
+
+  const backHair = `M112 160 C108 112 138 74 180 74 C222 74 252 112 248 160 C253 224 248 ${hairBottom - 42} 238 ${hairBottom} C226 ${hairBottom + 10} 212 ${hairBottom - 4} 202 ${hairBottom - 10} L158 ${hairBottom - 10} C148 ${hairBottom - 4} 134 ${hairBottom + 10} 122 ${hairBottom} C112 ${hairBottom - 42} 107 224 112 160 Z`
+  groups.push({ name: 'back-hair', shapes: [
+    { type: 'path', d: backHair, fill: hair, role: 'back-hair-mass', ...(style.bold ? { stroke: style.line, width: 1.5 } : {}) },
+    { type: 'path', d: 'M126 136 Q180 88 234 136', stroke: '#ffffff', width: 4, opacity: 0.2, cap: 'round' },
+  ] })
+
+  const bodyShapes = [
+    { type: 'path', d: 'M30 460 Q44 360 118 322 Q140 312 156 316 L180 340 L204 316 Q220 312 242 322 Q316 360 330 460 Z', fill: clothing, role: 'shoulders', ...(style.bold ? { stroke: style.line, width: 1.5 } : {}) },
+    { type: 'path', d: 'M52 460 Q60 368 122 328 L138 460 Z', fill: '#000000', opacity: 0.07 },
+    { type: 'path', d: 'M308 460 Q300 368 238 328 L222 460 Z', fill: '#ffffff', opacity: 0.06 },
+  ]
+  if (v.outfit === 'Travel cloak') {
+    bodyShapes.push({ type: 'path', d: 'M30 460 Q38 350 112 318 L142 460 Z', fill: '#000000', opacity: 0.09 })
+    bodyShapes.push({ type: 'path', d: 'M330 460 Q322 350 248 318 L218 460 Z', fill: '#ffffff', opacity: 0.07 })
+  }
+  if (v.outfit === 'Ceremonial robe') {
+    bodyShapes.push({ type: 'path', d: 'M18 460 Q34 344 116 318 L150 460 Z', fill: clothing, opacity: 0.85 })
+    bodyShapes.push({ type: 'path', d: 'M342 460 Q326 344 244 318 L210 460 Z', fill: clothing, opacity: 0.85 })
+  }
+  groups.push({ name: 'shoulders-body', shapes: bodyShapes })
+
+  groups.push({ name: 'neck', shapes: [
+    { type: 'path', d: 'M154 246 C154 280 154 314 157 327 C160 338 168 344 180 344 C192 344 200 338 203 327 C206 314 206 280 206 246 Z', fill: skin, role: 'neck', ...(style.bold ? { stroke: style.line, width: 1.4 } : {}) },
+    { type: 'path', d: 'M154 246 C154 280 154 314 157 327 C160 337 168 343 180 344 L180 246 Z', fill: '#000000', opacity: 0.08 },
+    { type: 'path', d: 'M206 246 C206 280 206 314 203 327 C200 337 192 343 180 344 L180 246 Z', fill: '#000000', opacity: 0.1 },
+    { type: 'path', d: 'M167 268 C165 294 166 320 171 334', stroke: '#ffffff', width: 6, opacity: 0.12, cap: 'round' },
+  ] })
+
+  const collarShapes = portraitCollarShapes(v, clothing, style)
+  if (collarShapes[0]) collarShapes[0] = { ...collarShapes[0], role: 'collar' }
+  groups.push({ name: 'collar', shapes: collarShapes })
+
+  const headShapes = [
+    { type: 'ellipse', cx: 106, cy: 190, rx: 13, ry: 21, fill: skin, role: 'ear-left', ...(style.bold ? { stroke: style.line, width: 1.4 } : {}) },
+    { type: 'ellipse', cx: 254, cy: 190, rx: 13, ry: 21, fill: skin, role: 'ear-right', ...(style.bold ? { stroke: style.line, width: 1.4 } : {}) },
+    { type: 'path', d: 'M101 184 Q108 190 103 200', stroke: '#000000', width: 2, opacity: 0.12, cap: 'round' },
+    { type: 'path', d: 'M259 184 Q252 190 257 200', stroke: '#000000', width: 2, opacity: 0.12, cap: 'round' },
+    { type: 'path', d: 'M180 96 C221 96 252 123 252 166 C252 211 226 274 180 274 C134 274 108 211 108 166 C108 123 139 96 180 96 Z', fill: skin, role: 'face', stroke: style.ink === 'none' ? 'none' : style.ink, width: style.bold ? 2 : 0, join: 'round' },
+    { type: 'ellipse', cx: 148, cy: 148, rx: 24, ry: 30, fill: '#ffffff', opacity: 0.08 },
+    { type: 'path', d: 'M150 257 Q180 279 210 257', stroke: '#000000', width: 4, opacity: 0.1, cap: 'round' },
+  ]
+  headShapes.push(...portraitEyeShapes(148, eye, hair, style, v, 'left'))
+  headShapes.push(...portraitEyeShapes(212, eye, hair, style, v, 'right'))
+  headShapes.push({ type: 'path', d: 'M178 202 Q172 220 180 225 Q188 222 187 218', stroke: '#6d4b43', width: 2, opacity: 0.7, cap: 'round' })
+  headShapes.push(...portraitExpressionShapes(v, hair))
+  headShapes.push(...portraitDetailShapes(v))
+  groups.push({ name: 'head-features', shapes: headShapes })
+
+  groups.push({ name: 'front-hair', shapes: portraitFrontHairShapes(v, hair, style, hairBottom) })
+  groups.push({ name: 'accessories', shapes: portraitAccessoryShapes(v, style) })
+
+  const atmosphere = []
+  const mood = String(v.mood || '').toLowerCase()
+  const lighting = String(v.lighting || '').toLowerCase()
+  if (['tense', 'gloomy', 'mysterious'].some((word) => mood.includes(word))) atmosphere.push({ type: 'rect', x: 0, y: 0, width: 360, height: 460, fill: '#282640', opacity: 0.12 })
+  if (['moonlight', 'cool'].some((word) => lighting.includes(word))) atmosphere.push({ type: 'rect', x: 0, y: 0, width: 360, height: 460, fill: '#96c8ff', opacity: 0.11 })
+  if (['golden', 'warm', 'candle'].some((word) => lighting.includes(word)) || mood.includes('warm') || mood.includes('hopeful')) atmosphere.push({ type: 'rect', x: 0, y: 0, width: 360, height: 460, fill: '#ffbe78', opacity: 0.1 })
+  groups.push({ name: 'atmosphere', shapes: atmosphere })
+
+  return groups
+}
+
+function characterPortraitSvg(visual, name) {
+  const v = mergedVisual(visual)
+  const style = portraitStyle(v)
   const gradientId = `portrait-${++portraitGradientCounter}`
-  const eyeMarkup = (cx) => {
-    const cy = 188
-    if (v.eye_shape === 'Round') return `<g><ellipse cx="${cx}" cy="${cy}" rx="13" ry="15" fill="#fffdf5" stroke="${line}" stroke-width="${isInk ? 2 : 1.2}"/><circle cx="${cx}" cy="${cy + 1}" r="7" fill="${eye}"/><circle cx="${cx}" cy="${cy + 1}" r="3" fill="#1a1b26"/><circle cx="${cx - 3}" cy="${cy - 3}" r="2" fill="#fff" opacity=".85"/></g>`
-    if (v.eye_shape === 'Hooded') return `<g><path d="M${cx - 17} ${cy + 2} Q${cx} ${cy - 8} ${cx + 17} ${cy + 2} Q${cx} ${cy + 14} ${cx - 17} ${cy + 2}Z" fill="#fffdf5" stroke="${line}" stroke-width="${isInk ? 2 : 1.2}"/><circle cx="${cx}" cy="${cy + 3}" r="6" fill="${eye}"/><circle cx="${cx}" cy="${cy + 3}" r="2.5" fill="#1a1b26"/><path d="M${cx - 18} ${cy - 1} Q${cx} ${cy - 15} ${cx + 18} ${cy - 2}" fill="none" stroke="${hair}" stroke-width="5" stroke-linecap="round" opacity=".92"/></g>`
-    return `<g><path d="M${cx - 17} ${cy} Q${cx} ${cy - 12} ${cx + 17} ${cy} Q${cx} ${cy + 12} ${cx - 17} ${cy}Z" fill="#fffdf5" stroke="${line}" stroke-width="${isInk ? 2 : 1.2}"/><circle cx="${cx}" cy="${cy + 1}" r="6.5" fill="${eye}"/><circle cx="${cx}" cy="${cy + 1}" r="2.8" fill="#1a1b26"/><circle cx="${cx - 2.5}" cy="${cy - 2.5}" r="1.8" fill="#fff" opacity=".9"/></g>`
-  }
-  const frontHair = () => {
-    if (v.hairstyle === 'Soft braid') return `<g><path d="M105 163 C110 105 145 82 181 82 C222 82 252 110 256 163 C239 142 222 131 203 126 C186 148 159 155 137 143 C123 140 112 150 105 163Z" fill="${hair}"/><path d="M250 146 C274 176 271 225 257 268" fill="none" stroke="${hair}" stroke-width="18" stroke-linecap="round"/>${[0, 1, 2, 3, 4].map((index) => `<ellipse cx="${263 - index * 2}" cy="${158 + index * 25}" rx="11" ry="9" fill="${hair}" stroke="${isInk ? '#3d3b50' : '#ffffff55'}" stroke-width="1.2" transform="rotate(${index % 2 ? 18 : -18} ${263 - index * 2} ${158 + index * 25})"/>`).join('')}</g>`
-    if (v.hairstyle === 'Tucked bob') return `<g><path d="M100 168 C102 105 140 78 181 78 C224 78 260 108 260 170 L260 215 C250 205 244 192 242 176 C220 160 195 146 176 146 C150 146 128 158 117 177 C115 194 110 206 100 215Z" fill="${hair}"/><path d="M113 170 Q145 132 181 132 Q219 132 248 170" fill="none" stroke="#ffffff40" stroke-width="3"/><path d="M247 184 Q262 196 250 212" fill="none" stroke="${hair}" stroke-width="12" stroke-linecap="round"/></g>`
-    return `<g><path d="M104 164 C110 104 145 82 181 82 C223 82 253 110 257 164 C241 144 225 134 204 128 C190 151 163 158 139 144 C124 139 112 150 104 164Z" fill="${hair}"/><path d="M104 158 Q91 190 100 226 Q108 250 99 276" fill="none" stroke="${hair}" stroke-width="15" stroke-linecap="round"/><path d="M256 158 Q269 190 260 226 Q252 250 261 276" fill="none" stroke="${hair}" stroke-width="15" stroke-linecap="round"/><path d="M132 120 Q161 101 193 112" fill="none" stroke="#ffffff42" stroke-width="4" stroke-linecap="round"/></g>`
-  }
-  const clothingMarkup = () => {
-    if (v.outfit === 'Travel cloak') return `<g><path d="M36 460 Q48 352 122 326 L180 360 L238 326 Q312 352 324 460Z" fill="${clothing}"/><path d="M112 330 Q180 302 248 330 L226 366 Q180 392 134 366Z" fill="${clothing}" opacity=".78"/><path d="M126 332 Q180 360 234 332" fill="none" stroke="#e9dcc8" stroke-width="3" opacity=".7"/></g>`
-    if (v.outfit === 'Market dress') return `<g><path d="M56 460 Q80 360 130 332 L180 366 L230 332 Q280 360 304 460Z" fill="${clothing}"/><path d="M130 332 Q154 350 180 366 Q206 350 230 332" fill="none" stroke="#fff5e8" stroke-width="3"/><path d="M146 334 L164 370 M214 334 L196 370" stroke="#fff5e8" stroke-width="7" stroke-linecap="round"/></g>`
-    return `<g><path d="M40 460 Q56 356 126 328 L180 366 L234 328 Q304 356 320 460Z" fill="${clothing}"/><path d="M126 328 L180 386 L152 332Z" fill="#4f5449" opacity=".65"/><path d="M234 328 L180 386 L208 332Z" fill="#4f5449" opacity=".65"/><path d="M180 366 L180 460" stroke="#3d4039" stroke-width="2" opacity=".4"/></g>`
-  }
-  const expression = () => {
-    if (v.expression === 'Curious') return `<g><path d="M132 160 Q148 151 164 159" fill="none" stroke="${hair}" stroke-width="6" stroke-linecap="round"/><path d="M196 159 Q212 151 228 160" fill="none" stroke="${hair}" stroke-width="6" stroke-linecap="round"/><ellipse cx="180" cy="250" rx="6" ry="8" fill="#8c5b5b"/></g>`
-    if (v.expression === 'Resolute') return `<g><path d="M132 162 L164 162 M196 162 L228 162" fill="none" stroke="${hair}" stroke-width="6" stroke-linecap="round"/><path d="M166 250 L194 250" fill="none" stroke="#8c5b5b" stroke-width="3" stroke-linecap="round"/></g>`
-    return `<g><path d="M132 163 Q148 158 164 162" fill="none" stroke="${hair}" stroke-width="6" stroke-linecap="round"/><path d="M196 162 Q212 158 228 163" fill="none" stroke="${hair}" stroke-width="6" stroke-linecap="round"/><path d="M165 247 Q180 255 195 247" fill="none" stroke="#8c5b5b" stroke-width="3" stroke-linecap="round"/></g>`
-  }
-  const facialDetail = () => {
-    if (v.facial_detail === 'Soft freckles') return `<g fill="#7a5147" opacity=".68"><circle cx="130" cy="215" r="2.1"/><circle cx="138" cy="221" r="1.7"/><circle cx="126" cy="224" r="1.5"/><circle cx="230" cy="215" r="2.1"/><circle cx="222" cy="221" r="1.7"/><circle cx="234" cy="224" r="1.5"/></g>`
-    if (v.facial_detail === 'Beauty mark') return `<circle cx="218" cy="232" r="3.2" fill="#5c3f3a" opacity=".85"/>`
-    return ''
-  }
-  const accessoryMarkup = () => {
-    const parts = []
-    if (accessories.includes('Round glasses')) parts.push(`<g fill="none" stroke="#4a3b50" stroke-width="3.4" opacity=".92"><circle cx="148" cy="188" r="22"/><circle cx="212" cy="188" r="22"/><path d="M170 186 Q180 180 190 186"/><path d="M126 185 L105 181 M234 185 L255 181"/></g>`)
-    if (accessories.includes('Star pin')) parts.push(`<path d="M224 350 L229 362 L242 362 L232 370 L236 383 L224 375 L212 383 L216 370 L206 362 L219 362Z" fill="#e6c37a" stroke="#8a6d3f" stroke-width="1.5"/>`)
-    if (accessories.includes('Brass compass')) parts.push(`<g><circle cx="142" cy="368" r="17" fill="#d8b26b" stroke="#7b6135" stroke-width="2.5"/><circle cx="142" cy="368" r="11" fill="#fff7df" stroke="#7b6135" stroke-width="1.2"/><path d="M142 359 L146 368 L142 377 L138 368Z" fill="#9b4f45"/><circle cx="142" cy="368" r="2" fill="#7b6135"/></g>`)
-    return parts.join('')
-  }
-  return `<svg class="portrait-svg" viewBox="0 0 360 460" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Layered visual preview${name ? ` of ${escapeHtml(name)}` : ''}"><defs><linearGradient id="${gradientId}-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${backgroundA}"/><stop offset="100%" stop-color="${backgroundB}"/></linearGradient><linearGradient id="${gradientId}-skin" x1="0" y1="0" x2=".8" y2="1"><stop offset="0%" stop-color="${skin}" stop-opacity=".94"/><stop offset="100%" stop-color="${skin}"/></linearGradient></defs><rect width="360" height="460" fill="url(#${gradientId}-bg)"/><circle cx="64" cy="72" r="58" fill="#fff" opacity="${isInk ? '.14' : '.26'}"/><circle cx="306" cy="118" r="80" fill="#fff" opacity="${isInk ? '.08' : '.16'}"/>${clothingMarkup()}<path d="M98 168 C88 236 94 ${hairBottom - 12} 180 ${hairBottom + 8} C266 ${hairBottom - 12} 272 236 262 168 L262 112 L98 112Z" fill="${hair}"/><ellipse cx="106" cy="192" rx="13" ry="21" fill="url(#${gradientId}-skin)"/><ellipse cx="254" cy="192" rx="13" ry="21" fill="url(#${gradientId}-skin)"/><ellipse cx="180" cy="186" rx="72" ry="88" fill="url(#${gradientId}-skin)" stroke="${isInk ? '#4a3b50' : 'none'}" stroke-width="${isInk ? 2 : 0}"/>${eyeMarkup(148)}${eyeMarkup(212)}<path d="M178 196 Q172 220 180 224 Q188 221 187 218" fill="none" stroke="#6d4b43" stroke-width="2" stroke-linecap="round" opacity=".7"/>${expression()}${facialDetail()}${frontHair()}${accessoryMarkup()}</svg>`
+  const layers = buildPortraitShapes(v).map((group) => `<g data-layer="${group.name}">${group.shapes.map(portraitSvgShape).join('')}</g>`).join('')
+  return `<svg class="portrait-svg" viewBox="0 0 360 460" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Layered visual preview${name ? ` of ${escapeHtml(name)}` : ''}"><defs><linearGradient id="${gradientId}-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${style.backgroundA}"/><stop offset="100%" stop-color="${style.backgroundB}"/></linearGradient></defs><rect width="360" height="460" fill="url(#${gradientId}-bg)"/>${layers}</svg>`
 }
 
 function characterPortraitPreview(character) {
@@ -371,60 +681,22 @@ function paintBaseSilhouette(canvas, visual, name) {
   const context = canvas.getContext('2d')
   if (!context) return
   const v = mergedVisual(visual)
+  const style = portraitStyle(v)
   const width = canvas.width
   const height = canvas.height
-  const hair = optionColor(VISUAL_OPTIONS.hair_color, v.hair_color, '#4b352e')
-  const eye = optionColor(VISUAL_OPTIONS.eye_color, v.eye_color, '#71816b')
-  const skin = optionColor(VISUAL_OPTIONS.skin_tone, v.skin_tone, '#a86f55')
-  const clothing = outfitColor(v.outfit)
-  const gradient = context.createLinearGradient(0, 0, width, height)
-  gradient.addColorStop(0, '#E0D7FF')
-  gradient.addColorStop(1, '#FFD8BE')
+  context.clearRect(0, 0, width, height)
+  context.save()
+  context.scale(width / 360, height / 460)
+  const gradient = context.createLinearGradient(0, 0, 360, 460)
+  gradient.addColorStop(0, style.backgroundA)
+  gradient.addColorStop(1, style.backgroundB)
   context.fillStyle = gradient
-  context.fillRect(0, 0, width, height)
-  context.fillStyle = 'rgba(255,255,255,.28)'
-  context.beginPath(); context.arc(100, 110, 90, 0, Math.PI * 2); context.fill()
-  context.beginPath(); context.arc(640, 220, 120, 0, Math.PI * 2); context.fill()
-  const cx = width / 2
-  const cy = height / 2 + 30
-  const head = 150
-  const long = /long|waist|flowing|braid/i.test(v.hair_length)
-  context.fillStyle = hair
-  if (long) { context.beginPath(); context.ellipse(cx, cy + 90, head + 60, 290, 0, 0, Math.PI * 2); context.fill() }
-  context.fillStyle = clothing
-  context.beginPath(); context.ellipse(cx, cy + 360, 260, 190, 0, 0, Math.PI * 2); context.fill()
-  context.fillStyle = skin
-  context.fillRect(cx - 48, cy + 110, 96, 130)
-  context.beginPath(); context.ellipse(cx, cy, head, head * 1.12, 0, 0, Math.PI * 2); context.fill()
-  context.lineWidth = 5; context.strokeStyle = hair; context.stroke()
-  context.fillStyle = hair
-  context.beginPath(); context.ellipse(cx, cy - 96, head + 18, 78, 0, Math.PI, Math.PI * 2); context.fill()
-  const eyeY = cy - 28
-  for (const side of [-1, 1]) {
-    const ex = cx + side * 58
-    context.fillStyle = '#FFFDF5'
-    context.beginPath(); context.ellipse(ex, eyeY, 26, 18, 0, 0, Math.PI * 2); context.fill()
-    context.fillStyle = eye
-    context.beginPath(); context.arc(ex, eyeY + 2, 12, 0, Math.PI * 2); context.fill()
-    context.fillStyle = '#1A1B26'
-    context.beginPath(); context.arc(ex, eyeY + 2, 5, 0, Math.PI * 2); context.fill()
-    context.strokeStyle = hair; context.lineWidth = 8; context.lineCap = 'round'
-    context.beginPath(); context.moveTo(ex - 28, eyeY - 32); context.lineTo(ex + 26, eyeY - 38); context.stroke()
-  }
-  context.strokeStyle = '#8C5B5B'; context.lineWidth = 6
-  context.beginPath()
-  if (/smile|warm|joy/i.test(v.expression)) context.arc(cx, cy + 60, 34, 0.15, Math.PI - 0.15)
-  else if (/sad|melanch/i.test(v.expression)) context.arc(cx, cy + 92, 34, Math.PI + 0.15, Math.PI * 2 - 0.15)
-  else { context.moveTo(cx - 30, cy + 76); context.lineTo(cx + 30, cy + 76) }
-  context.stroke()
-  if (/glasses/i.test(String(v.accessories))) {
-    context.strokeStyle = '#4A3B50'; context.lineWidth = 5
-    for (const side of [-1, 1]) { context.beginPath(); context.arc(cx + side * 58, eyeY, 34, 0, Math.PI * 2); context.stroke() }
-    context.beginPath(); context.moveTo(cx - 24, eyeY); context.lineTo(cx + 24, eyeY); context.stroke()
-  }
-  context.fillStyle = '#3D3B50'
-  context.font = '600 34px "DM Sans", Arial, sans-serif'
-  context.fillText(String(name || 'Character').slice(0, 28), 40, height - 42)
+  context.fillRect(0, 0, 360, 460)
+  paintPortraitShapes(context, buildPortraitShapes(v))
+  context.fillStyle = style.bold ? '#3d3b50' : '#4a3b50'
+  context.font = '600 16px "DM Sans", Arial, sans-serif'
+  context.fillText(String(name || 'Character').slice(0, 28), 20, 440)
+  context.restore()
 }
 
 function visualFromForm(form) {

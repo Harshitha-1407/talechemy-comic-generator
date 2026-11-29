@@ -440,6 +440,38 @@ class TalechemyApiTests(unittest.TestCase):
             else:
                 os.environ["TALECHEMY_IMAGE_PROVIDER"] = previous
 
+    def test_local_portrait_connects_face_neck_and_shoulders(self):
+        visual = {
+            "hairstyle": "Soft braid", "hair_length": "Long", "hair_color": "Copper",
+            "eye_shape": "Wide", "eye_color": "Amber", "skin_tone": "Golden tan",
+            "facial_detail": "Soft freckles", "expression": "Resolute",
+            "outfit": "Travel cloak", "accessories": ["Round glasses"],
+        }
+        data = image_service.render_portrait_png(
+            visual, "Mara", "Cartographer", "Watercolor storybook",
+            "Quiet", "Soft daylight", "Portrait", 1,
+        )
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+        background = image.getpixel((6, 6))
+
+        def transformed_y(value: int) -> int:
+            return int(round((10 + 230 + (value - 230) * 1.08) * (900 / 460)))
+
+        def reads_as_background(pixel) -> bool:
+            return sum(abs(a - b) for a, b in zip(pixel, background)) < 30
+
+        center_column = [
+            image.getpixel((360, y))
+            for y in range(transformed_y(250), transformed_y(345), 8)
+        ]
+        self.assertTrue(center_column)
+        self.assertFalse(any(reads_as_background(pixel) for pixel in center_column))
+
+        neck = image.getpixel((360, transformed_y(280)))
+        skin = image_service._rgb(image_service._named_color("Golden tan", image_service.SKIN_TONES, "#D8A982"))
+        self.assertLess(sum(abs(a - b) for a, b in zip(neck, skin)), 100)
+        self.assertFalse(reads_as_background(image.getpixel((187, transformed_y(350)))))
+
     def test_generation_modes_route_reports_offline_defaults(self):
         modes = self.client.get("/api/generation/modes").get_json()
         self.assertEqual(modes["llm"], "mock")
