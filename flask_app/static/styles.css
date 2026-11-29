@@ -115,3 +115,16 @@ body{font-size:15px;line-height:1.6}button,input,textarea,select{font-size:15px;
 .profile-modal .profile-avatar-row{display:flex;align-items:center;gap:14px;margin:14px 0}.profile-avatar-large{display:grid;place-items:center;width:64px;height:64px;flex:0 0 64px;border-radius:20px;background:var(--peach);color:var(--peach-ink);font:600 25px Fraunces,Georgia,serif;overflow:hidden}.profile-avatar-large img{width:100%;height:100%;object-fit:cover}
 @media(max-width:900px){.auth-layout{grid-template-columns:1fr;max-width:560px}.auth-intro{text-align:center}.auth-intro h1,.auth-intro>p{margin-left:auto;margin-right:auto}.auth-feature-list{display:none}.auth-card{margin-top:8px}}
 @media(max-width:480px){.auth-shell{padding:70px 14px 28px}.auth-card{padding:20px}.auth-intro h1{font-size:36px}.auth-checks{flex-direction:column}}
+
+/* Brand logo: keeps the inline mark until the uploaded asset loads. */
+.brand-logo{position:relative;display:grid;place-items:center;width:148px;max-width:100%;height:42px;padding:3px;border-radius:12px;overflow:hidden;background:rgba(255,254,248,.72);border:1px solid rgba(61,59,80,.08);box-shadow:inset 0 1px 0 rgba(255,255,255,.65)}
+.brand-logo-image{display:none;width:100%;height:100%;object-fit:contain;object-position:center;mix-blend-mode:multiply}
+.brand-logo.is-loaded .brand-logo-image{display:block}
+.brand-logo.is-loaded .brand-logo-fallback{display:none}
+.brand-logo.is-loaded+.brand-wordmark{display:none}
+.brand-logo-fallback{width:19px;height:19px}
+.theme-dark .brand-logo{background:rgba(253,252,240,.94);border-color:rgba(224,215,255,.32);box-shadow:0 6px 18px rgba(0,0,0,.24),inset 0 1px 0 rgba(255,255,255,.65)}
+.theme-dark .brand-logo-image{mix-blend-mode:normal}
+.auth-brand .brand-logo{width:172px;height:48px;border-radius:14px}
+.auth-shell.theme-dark .brand-logo{border-color:rgba(224,215,255,.38);box-shadow:0 8px 22px rgba(0,0,0,.3),inset 0 1px 0 rgba(255,255,255,.7)}
+@media(max-width:720px){.auth-brand .brand-logo{width:150px;height:42px}}

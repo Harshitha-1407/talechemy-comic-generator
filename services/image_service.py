@@ -1,30 +1,48 @@
-"""Swappable local image generation service.
+"""Swappable image generation service.
 
-The default provider renders deterministic PNG drafts with Pillow. It saves
-real files under Flask's static folders and never calls an image API. A real
-provider can be introduced later by implementing the ``ImageProvider``
-protocol and selecting it explicitly with ``TALECHEMY_IMAGE_PROVIDER=real``.
+The default provider renders deterministic PNG drafts with Pillow. Set
+``IMAGE_PROVIDER=cloudflare`` with backend-only credentials to generate through
+Cloudflare Workers AI Flux instead; failures can fall back to the local mock.
+All bytes are saved under Flask's static folders, and provider keys never reach
+the browser. The legacy ``TALECHEMY_IMAGE_PROVIDER`` variable still overrides
+the provider selection.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import io
+import json
+import logging
 import math
 import os
 import random
 import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Protocol
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 __all__ = [
     "ImageProvider",
+    "ImageProviderError",
+    "ImageProviderConfigurationError",
+    "CloudflareApiError",
+    "CloudflareImageProvider",
     "MockImageProvider",
     "RealImageProviderStub",
     "get_image_provider",
     "generation_mode",
+    "effective_generation_mode",
+    "generation_status",
     "provider_name",
+    "build_portrait_prompt",
+    "build_panel_prompt",
     "render_portrait_png",
     "render_panel_png",
     "save_portrait",
@@ -33,6 +51,9 @@ __all__ = [
     "panel_filename",
     "PALETTES",
 ]
+
+LOGGER = logging.getLogger(__name__)
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class ImageProvider(Protocol):
@@ -43,45 +64,463 @@ class ImageProvider(Protocol):
         ...
 
 
-class RealImageProviderStub:
-    """Explicit failure mode until a hosted image adapter is installed."""
+class ImageProviderError(RuntimeError):
+    """Base class for clear, route-safe image provider failures."""
 
-    def render_portrait(self, request: dict[str, Any]) -> bytes:
-        raise RuntimeError(
-            "TALECHEMY_IMAGE_PROVIDER=real is selected, but no real image adapter "
-            "is installed. Keep TALECHEMY_IMAGE_PROVIDER=mock for offline local "
-            "generation, or implement services.image_service.RealImageProviderStub."
-        )
 
-    def render_panel(self, request: dict[str, Any]) -> bytes:
-        return self.render_portrait(request)
+class ImageProviderConfigurationError(ImageProviderError):
+    """Raised when a selected provider cannot be used with the current config."""
+
+
+class CloudflareApiError(ImageProviderError):
+    """Raised when Cloudflare Workers AI rejects or cannot complete a request."""
+
+
+def _load_backend_env(path: Path) -> None:
+    """Load backend-only KEY=VALUE settings without overriding process env.
+
+    ``python-dotenv`` is optional; this small parser keeps the Flask app free of
+    a new hard dependency while still reading a root ``.env``. Values are only
+    written to ``os.environ`` on the server and are never sent to templates.
+    """
+
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if entry.startswith("export "):
+            entry = entry[7:].strip()
+        if "=" not in entry:
+            continue
+        key, value = entry.split("=", 1)
+        key = key.strip()
+        if not key or key in os.environ:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        os.environ[key] = value
+
+
+_load_backend_env(_REPO_ROOT / ".env")
+
+
+def _env_text(name: str, default: str = "") -> str:
+    return str(os.environ.get(name, default) or "").strip()
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    value = _env_text(name)
+    if not value:
+        return default
+    return value.lower() not in {"0", "false", "no", "off"}
+
+
+def _normalize_provider_mode(value: str) -> str:
+    mode = value.strip().lower() or "mock"
+    if mode in {"cf", "workers-ai", "workers_ai", "cloudflare"}:
+        return "cloudflare"
+    if mode in {"local", "mock"}:
+        return "mock"
+    if mode in {"real", "stub"}:
+        return "real"
+    if mode in {"none", "disabled", "off"}:
+        return "none"
+    return mode
+
+
+def _configured_provider_mode() -> str:
+    # The legacy variable wins when explicitly set so older env files and
+    # tests keep their established behavior.
+    selected = _env_text("TALECHEMY_IMAGE_PROVIDER") or _env_text("IMAGE_PROVIDER") or "mock"
+    return _normalize_provider_mode(selected)
 
 
 def generation_mode() -> str:
-    return os.environ.get("TALECHEMY_IMAGE_PROVIDER", "mock").strip().lower() or "mock"
+    """Return the configured image provider mode."""
+
+    return _configured_provider_mode()
+
+
+def cloudflare_config() -> dict[str, Any]:
+    """Return backend-only Cloudflare settings; callers must not expose tokens."""
+
+    try:
+        steps = int(_env_text("CLOUDFLARE_FLUX_STEPS", "4") or 4)
+    except ValueError:
+        steps = 4
+    try:
+        timeout = float(_env_text("CLOUDFLARE_REQUEST_TIMEOUT", "45") or 45)
+    except ValueError:
+        timeout = 45.0
+    return {
+        "account_id": _env_text("CLOUDFLARE_ACCOUNT_ID"),
+        "api_token": _env_text("CLOUDFLARE_API_TOKEN"),
+        "model": _env_text("CLOUDFLARE_FLUX_MODEL", "@cf/black-forest-labs/flux-1-schnell")
+        or "@cf/black-forest-labs/flux-1-schnell",
+        "steps": min(8, max(1, steps)),
+        "timeout": min(180.0, max(1.0, timeout)),
+        "fallback_to_mock": _env_flag("CLOUDFLARE_FALLBACK_TO_MOCK", True),
+    }
+
+
+def cloudflare_is_configured() -> bool:
+    config = cloudflare_config()
+    return bool(config["account_id"] and config["api_token"])
+
+
+def effective_generation_mode() -> str:
+    """Report the mode the app can actually use right now."""
+
+    selected = generation_mode()
+    if selected == "cloudflare" and not cloudflare_is_configured() and cloudflare_config()["fallback_to_mock"]:
+        return "mock"
+    return selected
+
+
+def generation_status() -> dict[str, Any]:
+    """Public, token-free provider status for the generation modes endpoint."""
+
+    config = cloudflare_config()
+    return {
+        "configured_mode": generation_mode(),
+        "effective_mode": effective_generation_mode(),
+        "cloudflare": {
+            "configured": cloudflare_is_configured(),
+            "model": config["model"],
+            "steps": config["steps"],
+            "fallback_to_mock": config["fallback_to_mock"],
+            "account_id_set": bool(config["account_id"]),
+            "api_token_set": bool(config["api_token"]),
+        },
+    }
 
 
 def provider_name(provider: Any) -> str:
     return os.environ.get("TALECHEMY_IMAGE_NAME") or provider.__class__.__name__
 
 
-def get_image_provider(mode: str | None = None) -> Any:
-    selected = (mode or generation_mode()).strip().lower() or "mock"
-    if selected == "mock":
-        return MockImageProvider()
-    if selected == "real":
-        return RealImageProviderStub()
-    if selected == "none":
-        return NoopImageProvider()
-    raise RuntimeError(f"Unknown image provider mode {selected!r}. Use 'mock', 'real', or 'none'.")
+def _flatten_values(value: Any) -> str:
+    if isinstance(value, (list, tuple, set)):
+        return ", ".join(_compact_text(item, 120) for item in value if _compact_text(item, 120))
+    return _compact_text(value)
+
+
+PORTRAIT_TRAIT_LABELS = (
+    ("hairstyle", "hairstyle"),
+    ("hair_length", "hair length"),
+    ("hair_color", "hair color"),
+    ("eye_shape", "eye shape"),
+    ("eye_color", "eye color"),
+    ("skin_tone", "skin tone"),
+    ("facial_detail", "facial details"),
+    ("expression", "expression"),
+    ("outfit", "attire"),
+    ("accessories", "accessories"),
+)
+
+
+def _visual_traits(visual: dict[str, Any] | None) -> str:
+    visual = visual if isinstance(visual, dict) else {}
+    traits = []
+    for key, label in PORTRAIT_TRAIT_LABELS:
+        value = _flatten_values(visual.get(key))
+        if value:
+            traits.append(f"{label}: {value}")
+    art_style = _flatten_values(visual.get("art_style"))
+    if art_style:
+        traits.append(f"art style: {art_style}")
+    return "; ".join(traits)
+
+
+def build_portrait_prompt(request: dict[str, Any]) -> str:
+    """Build a deterministic, anatomy-aware prompt for a character portrait."""
+
+    visual = request.get("visual") if isinstance(request.get("visual"), dict) else {}
+    name = _compact_text(request.get("name"), 80) or "the character"
+    role = _compact_text(request.get("role"), 100)
+    appearance = _compact_text(request.get("appearance"), 500)
+    art_style = _compact_text(request.get("art_style") or visual.get("art_style"), 160)
+    mood = _compact_text(request.get("mood"), 120)
+    lighting = _compact_text(request.get("lighting"), 120)
+    camera = _compact_text(request.get("camera"), 120) or "centered three-quarter bust portrait"
+    world = _compact_text(request.get("world_title"), 120)
+    genre = _compact_text(request.get("world_genre"), 80)
+    traits = _visual_traits(visual)
+
+    lead = f"Create a polished {art_style or 'storybook'} character portrait of {name}"
+    if role:
+        lead += f", {role}"
+    if world:
+        lead += f" from {world}"
+    if genre:
+        lead += f", a {genre} story"
+    lines = [lead + "."]
+    if appearance:
+        lines.append(f"Appearance: {appearance}.")
+    if traits:
+        lines.append(f"Visual traits: {traits}.")
+    direction = [f"Framing: {camera}"]
+    if mood:
+        direction.append(f"mood: {mood}")
+    if lighting:
+        direction.append(f"lighting: {lighting}")
+    lines.append(", ".join(direction) + ".")
+    lines.append(
+        "Anatomical consistency: one clear head with aligned eyes, brows, nose, mouth, and ears; "
+        "jaw and chin flow into a proportional neck; neck meets natural shoulders and collarbone; "
+        "shading is soft and the outfit collar sits naturally over the shoulders and neck."
+    )
+    lines.append(
+        "Clean single character, centered composition, no text, no captions, no speech bubbles, "
+        "no logos, no watermark, no extra limbs."
+    )
+    return " ".join(lines)[:6000]
+
+
+def build_panel_prompt(request: dict[str, Any]) -> str:
+    """Build a comic-panel prompt while leaving dialogue/captions to the UI."""
+
+    art_style = _compact_text(request.get("art_style"), 160) or "storybook comics"
+    description = _compact_text(request.get("description"), 1800)
+    action = _compact_text(request.get("action"), 800)
+    setting = _compact_text(request.get("setting"), 500)
+    mood = _compact_text(request.get("mood"), 120)
+    lighting = _compact_text(request.get("lighting"), 120)
+    camera = _compact_text(request.get("camera"), 160) or "cinematic panel perspective"
+    panel_number = request.get("panel_number") or 1
+    total_panels = request.get("total_panels") or 1
+    webtoon = bool(request.get("webtoon"))
+    characters = request.get("characters") if isinstance(request.get("characters"), list) else []
+
+    lines = [
+        f"Create one {art_style} comic panel illustration, panel {panel_number} of {total_panels}"
+        + (" in a vertical webtoon layout." if webtoon else ".")
+    ]
+    if description:
+        lines.append(f"Scene: {description}.")
+    if action:
+        lines.append(f"Action: {action}.")
+    if setting:
+        lines.append(f"Setting: {setting}.")
+    if characters:
+        descriptions = []
+        for character in characters[:6]:
+            if not isinstance(character, dict):
+                continue
+            name = _compact_text(character.get("name"), 80) or "a cast member"
+            role = _compact_text(character.get("role"), 80)
+            appearance = _compact_text(character.get("appearance"), 300)
+            traits = _visual_traits(character.get("visual") or {})
+            detail = name + (f", {role}" if role else "")
+            if appearance:
+                detail += f"; appearance: {appearance}"
+            if traits:
+                detail += f"; visual traits: {traits}"
+            descriptions.append(detail)
+        if descriptions:
+            lines.append("Cast: " + "; ".join(descriptions) + ".")
+    direction = [f"camera: {camera}"]
+    if mood:
+        direction.append(f"mood: {mood}")
+    if lighting:
+        direction.append(f"lighting: {lighting}")
+    lines.append("Art direction: " + ", ".join(direction) + ".")
+    lines.append(
+        "Keep dialogue and captions as editable UI overlays: leave clean negative space and do not "
+        "render any text, speech bubbles, captions, logos, watermarks, or panel borders in the image."
+    )
+    lines.append("Consistent anatomy, coherent character likenesses, no extra limbs.")
+    return " ".join(lines)[:6000]
+
+
+def _api_error_message(payload: Any, status: int | None = None) -> str:
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    messages = []
+    for error in errors or []:
+        if isinstance(error, dict):
+            messages.append(_compact_text(error.get("message") or error.get("code") or error, 300))
+        else:
+            messages.append(_compact_text(error, 300))
+    detail = "; ".join(messages[:3]) or "no error details returned"
+    prefix = f"Cloudflare Workers AI request failed (HTTP {status})" if status else "Cloudflare Workers AI request failed"
+    return f"{prefix}: {detail}"[:700]
+
+
+def _cloudflare_image_request(prompt: str, config: dict[str, Any]) -> tuple[bytes, str]:
+    account_id = config["account_id"]
+    api_token = config["api_token"]
+    if not account_id or not api_token:
+        raise ImageProviderConfigurationError(
+            "Cloudflare image generation requires CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN "
+            "in the backend .env file."
+        )
+    model = urllib.parse.quote(str(config["model"]), safe="@/._-")
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    body = {"prompt": _compact_text(prompt, 6000)}
+    steps = config.get("steps")
+    if steps is not None:
+        body["steps"] = steps
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, image/*",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=config["timeout"]) as response:
+            return response.read(), str(response.headers.get("Content-Type", ""))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(4096).decode("utf-8", "replace")
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            payload = None
+        message = _api_error_message(payload, exc.code)
+        LOGGER.error("Cloudflare Workers AI image request failed: %s", message)
+        raise CloudflareApiError(message) from exc
+    except urllib.error.URLError as exc:
+        message = f"Cloudflare Workers AI was unreachable: {_compact_text(exc.reason, 250)}"
+        LOGGER.error("%s", message)
+        raise CloudflareApiError(message) from exc
+    except TimeoutError as exc:
+        message = "Cloudflare Workers AI image request timed out."
+        LOGGER.error("%s", message)
+        raise CloudflareApiError(message) from exc
+
+
+def _decode_cloudflare_image(raw: bytes, content_type: str) -> Image.Image:
+    if not raw:
+        raise CloudflareApiError("Cloudflare returned an empty image response.")
+    image_data = raw
+    if not content_type.lower().startswith("image/"):
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, TypeError, ValueError) as exc:
+            raise CloudflareApiError("Cloudflare returned an unreadable image response.") from exc
+        if isinstance(payload, dict) and payload.get("success") is False:
+            raise CloudflareApiError(_api_error_message(payload))
+        candidates = []
+        if isinstance(payload, dict):
+            result = payload.get("result")
+            candidates.extend([payload.get("image"), payload.get("data")])
+            if isinstance(result, dict):
+                candidates.extend([result.get("image"), result.get("data"), result.get("output")])
+            elif isinstance(result, str):
+                candidates.append(result)
+        encoded = next((item for item in candidates if isinstance(item, str) and item.strip()), "")
+        if encoded.startswith("data:"):
+            encoded = encoded.split(",", 1)[-1]
+        if not encoded:
+            raise CloudflareApiError("Cloudflare response did not contain a base64 image payload.")
+        try:
+            image_data = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise CloudflareApiError("Cloudflare returned an invalid base64 image payload.") from exc
+    try:
+        image = Image.open(io.BytesIO(image_data))
+        image.load()
+        return image
+    except OSError as exc:
+        raise CloudflareApiError("Cloudflare returned image bytes Pillow could not decode.") from exc
+
+
+def _encode_png(image: Image.Image, size: tuple[int, int]) -> bytes:
+    fitted = ImageOps.fit(image.convert("RGB"), size, method=Image.Resampling.LANCZOS, centering=(0.5, 0.45))
+    buffer = io.BytesIO()
+    fitted.save(buffer, format="PNG", optimize=True)
+    return buffer.getvalue()
+
+
+class CloudflareImageProvider:
+    """Generate illustrations through Cloudflare Workers AI Flux with mock fallback."""
+
+    def __init__(self, config: dict[str, Any] | None = None):
+        self.config = config or cloudflare_config()
+
+    def _fallback(self, request: dict[str, Any], kind: str, reason: ImageProviderError) -> bytes:
+        if not self.config.get("fallback_to_mock"):
+            raise reason
+        LOGGER.warning("Cloudflare image generation failed (%s); using local mock fallback.", reason)
+        provider = MockImageProvider()
+        return provider.render_portrait(request) if kind == "portrait" else provider.render_panel(request)
+
+    def _render(self, request: dict[str, Any], kind: str) -> bytes:
+        prompt = build_portrait_prompt(request) if kind == "portrait" else build_panel_prompt(request)
+        if kind == "portrait":
+            size = (720, 900)
+        else:
+            size = (720, 1080) if bool(request.get("webtoon")) else (960, 640)
+        try:
+            raw, content_type = _cloudflare_image_request(prompt, self.config)
+            image = _decode_cloudflare_image(raw, content_type)
+            return _encode_png(image, size)
+        except ImageProviderError as exc:
+            return self._fallback(request, kind, exc)
+
+    def render_portrait(self, request: dict[str, Any]) -> bytes:
+        return self._render(request, "portrait")
+
+    def render_panel(self, request: dict[str, Any]) -> bytes:
+        return self._render(request, "panel")
+
+
+class RealImageProviderStub:
+    """Explicit legacy failure mode until a hosted adapter is installed."""
+
+    def render_portrait(self, request: dict[str, Any]) -> bytes:
+        raise ImageProviderConfigurationError(
+            "TALECHEMY_IMAGE_PROVIDER=real is selected, but no real image adapter "
+            "is installed. Use IMAGE_PROVIDER=cloudflare with backend credentials, "
+            "TALECHEMY_IMAGE_PROVIDER=mock for offline local generation, or "
+            "TALECHEMY_IMAGE_PROVIDER=none to disable generation."
+        )
+
+    def render_panel(self, request: dict[str, Any]) -> bytes:
+        return self.render_portrait(request)
 
 
 class NoopImageProvider:
     def render_portrait(self, request: dict[str, Any]) -> bytes:
-        raise RuntimeError("Image generation is disabled (TALECHEMY_IMAGE_PROVIDER=none).")
+        raise ImageProviderConfigurationError("Image generation is disabled (IMAGE_PROVIDER=none).")
 
     def render_panel(self, request: dict[str, Any]) -> bytes:
         return self.render_portrait(request)
+
+
+def get_image_provider(mode: str | None = None) -> Any:
+    """Construct a provider by name from backend environment configuration."""
+
+    selected = _normalize_provider_mode(mode or generation_mode())
+    if selected == "mock":
+        return MockImageProvider()
+    if selected == "cloudflare":
+        config = cloudflare_config()
+        if not config["account_id"] or not config["api_token"]:
+            message = (
+                "Cloudflare image generation requires CLOUDFLARE_ACCOUNT_ID and "
+                "CLOUDFLARE_API_TOKEN in the backend .env file."
+            )
+            if config["fallback_to_mock"]:
+                LOGGER.warning("%s Falling back to local mock generation.", message)
+                return MockImageProvider()
+            raise ImageProviderConfigurationError(message)
+        return CloudflareImageProvider(config)
+    if selected == "real":
+        return RealImageProviderStub()
+    if selected == "none":
+        return NoopImageProvider()
+    raise ImageProviderConfigurationError(
+        f"Unknown image provider mode {selected!r}. Use 'cloudflare', 'mock', 'real', or 'none'."
+    )
 
 
 PALETTES: dict[str, tuple[str, ...]] = {
@@ -719,7 +1158,7 @@ def render_panel_png(
     return _png_bytes(image)
 
 
-def _compact_text(value: str, limit: int) -> str:
+def _compact_text(value: str, limit: int = 400) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
 
 
@@ -754,7 +1193,10 @@ def save_portrait(folder: str | Path, name: str, visual: dict[str, str] | None, 
     payload = {"name": name, "visual": visual or {}, **kwargs}
     data = provider.render_portrait(payload)
     signature = "|".join(
-        f"{key}={kwargs.get(key, '')}" for key in ("art_style", "mood", "lighting", "camera")
+        f"{key}={kwargs.get(key, '')}" for key in (
+            "art_style", "mood", "lighting", "camera", "role", "appearance",
+            "world_title", "world_genre", "generation_token",
+        )
     )
     filename = portrait_filename(name, visual, int(kwargs.get("variant") or 0), signature)
     (directory / filename).write_bytes(data)
@@ -770,7 +1212,7 @@ def save_panel(folder: str | Path, scene_id: str, panel_number: int, request: di
     data = provider.render_panel(request)
     signature = "|".join(
         f"{key}={request.get(key, '')}" for key in sorted(
-            ("description", "art_style", "mood", "lighting", "camera", "setting", "action", "dialogue", "caption", "characters")
+            ("description", "art_style", "mood", "lighting", "camera", "setting", "action", "dialogue", "caption", "characters", "generation_token")
         )
     )
     filename = panel_filename(

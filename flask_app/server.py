@@ -27,7 +27,14 @@ REPO_ROOT = ROOT.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from services.image_service import get_image_provider, save_panel as save_panel_image, save_portrait as save_portrait_image  # noqa: E402
+from services.image_service import (  # noqa: E402
+    ImageProviderConfigurationError,
+    ImageProviderError,
+    effective_generation_mode,
+    generation_status,
+    save_panel as save_panel_image,
+    save_portrait as save_portrait_image,
+)
 from services.llm_service import build_context_summary, generate_suggestions as generate_llm_suggestions  # noqa: E402
 from database import connect, init_database  # noqa: E402
 from ai import TOOLS as AI_TOOLS, generate as generate_suggestions  # noqa: E402
@@ -83,10 +90,25 @@ CAPTION_POSITIONS = {"top", "bottom"}
 BUBBLE_POSITIONS = {"left", "right", "center"}
 CHARACTER_IMAGE_DIR = ROOT / "static" / "images" / "characters"
 GENERATED_COMIC_DIR = ROOT.parent / "generated" / "comics"
+BRAND_LOGO_PATH = ROOT / "static" / "images" / "talechemy-logo.png"
 RELATIONSHIP_DIRECTIONS = {"forward", "backward", "bidirectional"}
 ALLOWED_STATUSES = {"Draft", "Completed", "Archived"}
 MAX_TEXT = 50000
 AVATAR_DIR = ROOT / "static" / "images" / "avatars"
+
+
+@app.context_processor
+def inject_brand_logo() -> dict[str, str]:
+    """Expose the uploaded logo URL only when the file actually exists."""
+
+    try:
+        version = BRAND_LOGO_PATH.stat().st_mtime_ns if BRAND_LOGO_PATH.is_file() else 0
+    except OSError:
+        version = 0
+    if not version:
+        return {"brand_logo_url": ""}
+    return {"brand_logo_url": url_for("static", filename="images/talechemy-logo.png") + f"?v={version}"}
+
 DEMO_IDENTITY = "demo@talech.my"
 DEMO_DISPLAY_NAME = "Local Demo Author"
 AUTH_IDENTITY_PATTERN = re.compile(r"^[A-Za-z0-9._%+\-@]+$")
@@ -321,6 +343,17 @@ def publish_generated_image(data: bytes, label: str, folder: Path, filename: str
     except Exception:
         destination.unlink(missing_ok=True)
         raise
+
+
+def abort_for_image_error(error: Exception, fallback_description: str) -> None:
+    """Log a provider failure server-side and return a safe, useful HTTP error."""
+
+    logger.error("Image generation failed: %s", error)
+    if isinstance(error, ImageProviderConfigurationError):
+        abort(503, description=str(error))
+    if isinstance(error, ImageProviderError):
+        abort(502, description=str(error))
+    abort(500, description=fallback_description)
 
 
 def serialize_character(row: sqlite3.Row) -> dict[str, Any]:
@@ -1227,17 +1260,23 @@ def delete_character(character_id: str):
 
 @app.get("/api/generation/modes")
 def generation_modes():
-    """Report the active local/mock generation configuration to the UI."""
+    """Report the active provider configuration without exposing credentials."""
 
-    from services.image_service import generation_mode as image_mode
     from services.llm_service import generation_mode as llm_mode
 
-    return jsonify({"llm": llm_mode(), "image": image_mode(), "offline_only": True})
+    image = generation_status()
+    llm = llm_mode()
+    return jsonify({
+        "llm": llm,
+        "image": image["effective_mode"],
+        "offline_only": llm in {"mock", "none"} and image["effective_mode"] in {"mock", "none"},
+        "providers": image,
+    })
 
 
 @app.post("/api/characters/<character_id>/portrait/generate")
 def generate_character_portrait(character_id: str):
-    """Render a deterministic local portrait draft from the saved visual controls."""
+    """Render a portrait draft from the saved controls with the active provider."""
 
     character = scoped_row("characters", character_id)
     if character["reference_locked"]:
@@ -1247,8 +1286,9 @@ def generate_character_portrait(character_id: str):
     if isinstance(body.get("visual"), dict) and len(json.dumps(body["visual"])) <= 10000:
         visual = body["visual"]
     with connect(app.config["DATABASE"]) as db:
-        world = db.execute("SELECT art_style FROM worlds WHERE id = ? AND project_id = ?", (character["world_id"], current_project_id())).fetchone()
+        world = db.execute("SELECT art_style, title, genre FROM worlds WHERE id = ? AND project_id = ?", (character["world_id"], current_project_id())).fetchone()
     art_style = clean_text(body.get("art_style"), "Art style", 100) or (world["art_style"] if world else "") or "Watercolor storybook"
+    mode = effective_generation_mode()
     try:
         filename, data = save_portrait_image(
             CHARACTER_IMAGE_DIR,
@@ -1259,18 +1299,22 @@ def generate_character_portrait(character_id: str):
             lighting=clean_text(body.get("lighting"), "Lighting", 100),
             camera=clean_text(body.get("camera"), "Camera", 100),
             variant=int(body.get("variant", 0) or 0),
+            role=character["role"],
+            appearance=character["appearance"],
+            world_title=world["title"] if world else "",
+            world_genre=world["genre"] if world else "",
+            generation_token=new_id(),
         )
         upload_id, url = publish_generated_image(data, f"portrait-{character_id}", CHARACTER_IMAGE_DIR, filename)
-    except Exception:
-        logger.exception("Character portrait generation failed")
-        abort(500, description="The character portrait could not be rendered locally.")
+    except Exception as error:
+        abort_for_image_error(error, "The character portrait could not be rendered.")
     with connect(app.config["DATABASE"]) as db:
         portrait_path = f"flask_app/static/images/characters/{filename}"
         db.execute("UPDATE characters SET portrait_upload_id = ?, portrait_path = ?, visual_json = ?, updated_at = ? WHERE id = ? AND project_id = ?", (upload_id, portrait_path, json.dumps(visual, ensure_ascii=False), now(), character_id, current_project_id()))
         update_world_timestamp(db, character["world_id"], current_project_id())
         row = db.execute("SELECT * FROM characters WHERE id = ? AND project_id = ?", (character_id, current_project_id())).fetchone()
     result = serialize_character(row)
-    result.update({"url": url, "local_path": portrait_path, "portrait_path": portrait_path, "source": "local"})
+    result.update({"url": url, "local_path": portrait_path, "portrait_path": portrait_path, "source": mode})
     return jsonify(result), 201
 
 
@@ -1961,12 +2005,12 @@ def regenerate_panel(panel_id: str):
         "panel_number": panel["position"] + 1,
         "total_panels": max(1, total),
     }
+    render_request["generation_token"] = new_id()
     try:
         filename, data = save_panel_image(GENERATED_COMIC_DIR, panel["scene_id"], panel["position"] + 1, render_request)
         upload_id, url = publish_generated_image(data, f"panel-{panel_id}", GENERATED_COMIC_DIR, filename)
-    except Exception:
-        logger.exception("Panel illustration failed")
-        abort(500, description="The panel illustration could not be rendered from the saved character references.")
+    except Exception as error:
+        abort_for_image_error(error, "The panel illustration could not be rendered from the saved character references.")
     artwork_path = f"generated/comics/{filename}"
     with connect(app.config["DATABASE"]) as db:
         db.execute("UPDATE panels SET image_upload_id = ?, artwork_path = ?, visual_prompt = ?, updated_at = ? WHERE id = ? AND project_id = ?", (upload_id, artwork_path, visual_prompt, now(), panel_id, current_project_id()))
@@ -1977,6 +2021,7 @@ def regenerate_panel(panel_id: str):
     result["url"] = url
     result["local_path"] = artwork_path
     result["image_path"] = artwork_path
+    result["source"] = effective_generation_mode()
     return jsonify(result)
 
 
@@ -2017,12 +2062,12 @@ def generate_scene_panels(scene_id: str):
             "caption": brief["caption"],
             "panel_number": index + 1,
             "total_panels": count,
+            "generation_token": new_id(),
         }
         try:
             filename, data = save_panel_image(GENERATED_COMIC_DIR, scene_id, index + 1, render_request)
-        except Exception:
-            logger.exception("Scene panel illustration failed")
-            abort(500, description=f"Panel {index + 1} could not be illustrated from the saved scene and cast.")
+        except Exception as error:
+            abort_for_image_error(error, f"Panel {index + 1} could not be illustrated from the saved scene and cast.")
         prepared.append((brief, filename, data))
 
     local_paths: dict[str, str] = {}
@@ -2044,6 +2089,7 @@ def generate_scene_panels(scene_id: str):
     panels = [serialize_panel(row) for row in rows]
     for panel in panels:
         panel["local_path"] = local_paths.get(panel["id"], "")
+        panel["source"] = effective_generation_mode()
     return jsonify(panels), 201
 
 

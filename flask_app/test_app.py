@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import sqlite3
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 import database
 from database import init_database
@@ -478,6 +481,99 @@ class TalechemyApiTests(unittest.TestCase):
         self.assertEqual(modes["image"], "mock")
         self.assertTrue(modes["offline_only"])
 
+    def test_cloudflare_generation_changes_only_requested_image(self):
+        source = Image.new("RGB", (32, 32), "#C48A6A")
+        buffer = io.BytesIO()
+        source.save(buffer, format="PNG")
+        payload = json.dumps({
+            "success": True,
+            "result": {"image": base64.b64encode(buffer.getvalue()).decode("ascii")},
+        }).encode("utf-8")
+
+        class FakeResponse(io.BytesIO):
+            def __init__(self, body: bytes) -> None:
+                super().__init__(body)
+                self.headers = {"Content-Type": "application/json"}
+
+        def fake_urlopen(request: object, timeout: float | None = None) -> FakeResponse:
+            return FakeResponse(payload)
+
+        env = {
+            "TALECHEMY_IMAGE_PROVIDER": "",
+            "IMAGE_PROVIDER": "cloudflare",
+            "CLOUDFLARE_ACCOUNT_ID": "cf-account",
+            "CLOUDFLARE_API_TOKEN": "cf-token",
+            "CLOUDFLARE_FALLBACK_TO_MOCK": "1",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+            image_service.urllib.request, "urlopen", fake_urlopen
+        ):
+            world = self.create_world("Cloudflare World")
+            character = self.client.post(f"/api/worlds/{world['id']}/characters", json={
+                "name": "Mara", "role": "Cartographer",
+                "visual": {"hair_color": "Copper", "outfit": "Travel cloak"},
+            }).get_json()
+            first_portrait = self.client.post(f"/api/characters/{character['id']}/portrait/generate", json={})
+            self.assertEqual(first_portrait.status_code, 201, first_portrait.get_json())
+            first = first_portrait.get_json()
+            second = self.client.post(f"/api/characters/{character['id']}/portrait/generate", json={}).get_json()
+            self.assertEqual(first["source"], "cloudflare")
+            self.assertEqual(second["source"], "cloudflare")
+            self.assertNotEqual(first["portrait_url"], second["portrait_url"])
+            self.assertNotEqual(first["portrait_path"], second["portrait_path"])
+            self.assertNotIn("cf-token", json.dumps(second))
+
+            scene_id = world["chapters"][0]["scenes"][0]["id"]
+            generated = self.client.post(f"/api/scenes/{scene_id}/panels/generate", json={"count": 2})
+            self.assertEqual(generated.status_code, 201, generated.get_json())
+            panels = generated.get_json()
+            self.assertTrue(all(panel["source"] == "cloudflare" for panel in panels))
+            self.assertTrue(all("?v=" in panel["image_url"] for panel in panels))
+            regenerated = self.client.post(f"/api/panels/{panels[0]['id']}/regenerate", json={"variant": 9})
+            self.assertEqual(regenerated.status_code, 200, regenerated.get_json())
+            result = regenerated.get_json()
+            self.assertEqual(result["source"], "cloudflare")
+            self.assertNotEqual(result["image_url"], panels[0]["image_url"])
+            self.assertNotEqual(result["artwork_path"], panels[0]["artwork_path"])
+
+            after = self.client.get(f"/api/scenes/{scene_id}/panels").get_json()
+            self.assertEqual(after[0]["image_url"], result["image_url"])
+            self.assertEqual(after[1]["image_url"], panels[1]["image_url"])
+            self.assertEqual(after[1]["artwork_path"], panels[1]["artwork_path"])
+
+            repo_root = Path(__file__).resolve().parent.parent
+            paths = [repo_root / item["local_path"] for item in [*panels, result, first, second]]
+            try:
+                self.assertTrue(all(path.exists() and path.read_bytes().startswith(b"\x89PNG") for path in paths))
+            finally:
+                for path in paths:
+                    path.unlink(missing_ok=True)
+
+    def test_cloudflare_api_error_returns_clear_json_error(self):
+        env = {
+            "TALECHEMY_IMAGE_PROVIDER": "",
+            "IMAGE_PROVIDER": "cloudflare",
+            "CLOUDFLARE_ACCOUNT_ID": "cf-account",
+            "CLOUDFLARE_API_TOKEN": "cf-token",
+            "CLOUDFLARE_FALLBACK_TO_MOCK": "0",
+        }
+
+        def rate_limited(request: object, timeout: float | None = None) -> None:
+            raise urllib.error.HTTPError(
+                request.full_url, 429, "Too Many Requests", {},  # type: ignore[attr-defined]
+                io.BytesIO(b'{"success":false,"errors":[{"message":"Daily neuron limit reached"}]}'),
+            )
+
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+            image_service.urllib.request, "urlopen", rate_limited
+        ):
+            world = self.create_world()
+            character = self.client.post(f"/api/worlds/{world['id']}/characters", json={"name": "Mara"}).get_json()
+            response = self.client.post(f"/api/characters/{character['id']}/portrait/generate", json={})
+            self.assertEqual(response.status_code, 502)
+            self.assertIn("Daily neuron limit reached", response.get_json()["error"])
+            self.assertNotIn("cf-token", json.dumps(response.get_json()))
+
     def test_character_portrait_generation_and_canvas_drawing_persist_local_files(self):
         world = self.create_world()
         character = self.client.post(f"/api/worlds/{world['id']}/characters", json={
@@ -578,6 +674,175 @@ class TalechemyApiTests(unittest.TestCase):
         self.assertEqual(saved["bubble_position"], "left")
         webtoon = self.client.patch(f"/api/panels/{panel['id']}", json={"layout": "Vertical Webtoon"})
         self.assertEqual(webtoon.get_json()["aspect_ratio"], "Webtoon")
+
+
+class TalechemyCloudflareImageTests(unittest.TestCase):
+    def set_env(self, values: dict[str, str | None]) -> None:
+        previous: dict[str, str | None] = {}
+        for key, value in values.items():
+            previous[key] = os.environ.get(key)
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+        def restore() -> None:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+        self.addCleanup(restore)
+
+    def cloudflare_env(self, **overrides: str) -> None:
+        values = {
+            "TALECHEMY_IMAGE_PROVIDER": None,
+            "IMAGE_PROVIDER": "cloudflare",
+            "CLOUDFLARE_ACCOUNT_ID": "cf-account",
+            "CLOUDFLARE_API_TOKEN": "cf-token",
+            "CLOUDFLARE_FLUX_MODEL": "@cf/black-forest-labs/flux-1-schnell",
+            "CLOUDFLARE_FLUX_STEPS": "12",
+            "CLOUDFLARE_FALLBACK_TO_MOCK": "1",
+        }
+        values.update(overrides)
+        self.set_env(values)
+
+    def test_provider_modes_and_cloudflare_config_are_clamped(self):
+        with mock.patch.dict(os.environ, {
+            "TALECHEMY_IMAGE_PROVIDER": "",
+            "IMAGE_PROVIDER": "CLOUDFLARE",
+            "CLOUDFLARE_ACCOUNT_ID": "cf-account",
+            "CLOUDFLARE_API_TOKEN": "cf-token",
+            "CLOUDFLARE_FLUX_STEPS": "12",
+        }, clear=False):
+            self.assertEqual(image_service.generation_mode(), "cloudflare")
+            self.assertEqual(image_service.generation_status()["effective_mode"], "cloudflare")
+            self.assertEqual(image_service.cloudflare_config()["steps"], 8)
+            self.assertIsInstance(image_service.get_image_provider(), image_service.CloudflareImageProvider)
+
+        with mock.patch.dict(os.environ, {
+            "TALECHEMY_IMAGE_PROVIDER": "mock",
+            "IMAGE_PROVIDER": "cloudflare",
+        }, clear=False):
+            self.assertEqual(image_service.generation_mode(), "mock")
+
+        with mock.patch.dict(os.environ, {
+            "TALECHEMY_IMAGE_PROVIDER": "",
+            "IMAGE_PROVIDER": "cloudflare",
+            "CLOUDFLARE_ACCOUNT_ID": "",
+            "CLOUDFLARE_API_TOKEN": "",
+            "CLOUDFLARE_FLUX_STEPS": "-4",
+            "CLOUDFLARE_FALLBACK_TO_MOCK": "0",
+        }, clear=False):
+            self.assertEqual(image_service.cloudflare_config()["steps"], 1)
+            self.assertEqual(image_service.effective_generation_mode(), "cloudflare")
+            with self.assertRaises(image_service.ImageProviderConfigurationError):
+                image_service.get_image_provider()
+
+    def test_prompt_builders_cover_visual_traits_and_ui_overlays(self):
+        portrait = image_service.build_portrait_prompt({
+            "name": "Mara", "role": "Cartographer", "appearance": "Ink-stained hands",
+            "world_title": "Whispering Woods", "world_genre": "Fantasy",
+            "art_style": "Ink & wash", "mood": "Warm", "lighting": "Golden hour",
+            "camera": "Three-quarter bust", "visual": {
+                "hairstyle": "Soft braid", "hair_length": "Long", "hair_color": "Copper",
+                "eye_shape": "Wide", "eye_color": "Amber", "skin_tone": "Golden tan",
+                "facial_detail": "Freckles", "expression": "Resolute",
+                "outfit": "Travel cloak", "accessories": ["Brass compass"],
+            },
+        })
+        for expected in ("Mara", "Cartographer", "Ink-stained hands", "Whispering Woods",
+                         "hair color: Copper", "eye color: Amber", "Travel cloak",
+                         "Brass compass", "neck meets natural shoulders", "no text"):
+            self.assertIn(expected, portrait)
+
+        panel = image_service.build_panel_prompt({
+            "description": "Mara finds a hidden map", "action": "She lifts the lantern",
+            "setting": "An old tower", "art_style": "Graphic novel", "mood": "Tense",
+            "lighting": "Moonlight", "camera": "Low angle", "panel_number": 2,
+            "total_panels": 4,
+            "characters": [{"name": "Mara", "role": "Cartographer", "appearance": "Ink-stained hands",
+                            "visual": {"hair_color": "Copper", "outfit": "Travel cloak"}}],
+            "dialogue": "Do not draw this line", "caption": "Or this caption",
+        })
+        for expected in ("panel 2 of 4", "Mara finds a hidden map", "An old tower",
+                         "Low angle", "hair color: Copper", "editable UI overlays",
+                         "do not render any text"):
+            self.assertIn(expected, panel)
+        self.assertNotIn("Do not draw this line", panel)
+        self.assertNotIn("Or this caption", panel)
+
+    def test_cloudflare_provider_decodes_base64_and_uses_backend_config(self):
+        self.cloudflare_env()
+        source = Image.new("RGB", (80, 80), "#C48A6A")
+        buffer = io.BytesIO()
+        source.save(buffer, format="PNG")
+        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        payload = json.dumps({"success": True, "result": {"image": encoded}}).encode("utf-8")
+        captured: dict[str, object] = {}
+
+        class FakeResponse(io.BytesIO):
+            def __init__(self, body: bytes) -> None:
+                super().__init__(body)
+                self.headers = {"Content-Type": "application/json"}
+
+        def fake_urlopen(request: object, timeout: float | None = None) -> FakeResponse:
+            captured["url"] = request.full_url  # type: ignore[attr-defined]
+            captured["authorization"] = request.get_header("Authorization")  # type: ignore[attr-defined]
+            captured["body"] = json.loads(request.data.decode("utf-8"))  # type: ignore[attr-defined]
+            captured["timeout"] = timeout
+            return FakeResponse(payload)
+
+        original = image_service.urllib.request.urlopen
+        image_service.urllib.request.urlopen = fake_urlopen
+        try:
+            data = image_service.CloudflareImageProvider().render_portrait({
+                "name": "Mara", "role": "Cartographer", "art_style": "Ink & wash",
+                "visual": {"hair_color": "Copper", "outfit": "Travel cloak"},
+            })
+        finally:
+            image_service.urllib.request.urlopen = original
+
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(Image.open(io.BytesIO(data)).size, (720, 900))
+        self.assertEqual(
+            captured["url"],
+            "https://api.cloudflare.com/client/v4/accounts/cf-account/ai/run/@cf/black-forest-labs/flux-1-schnell",
+        )
+        self.assertEqual(captured["authorization"], "Bearer cf-token")
+        self.assertEqual(captured["body"]["steps"], 8)
+        self.assertIn("Mara", captured["body"]["prompt"])
+        self.assertNotIn("cf-token", json.dumps(image_service.generation_status()))
+
+    def test_cloudflare_falls_back_to_mock_for_missing_credentials_and_api_errors(self):
+        self.cloudflare_env(CLOUDFLARE_ACCOUNT_ID="", CLOUDFLARE_API_TOKEN="")
+        provider = image_service.get_image_provider()
+        self.assertIsInstance(provider, image_service.MockImageProvider)
+        self.assertTrue(provider.render_portrait({"name": "Mara"}).startswith(b"\x89PNG"))
+
+        self.cloudflare_env()
+        captured: dict[str, object] = {}
+
+        def rate_limited(request: object, timeout: float | None = None) -> None:
+            captured["url"] = request.full_url  # type: ignore[attr-defined]
+            raise urllib.error.HTTPError(
+                request.full_url, 429, "Too Many Requests", {},  # type: ignore[attr-defined]
+                io.BytesIO(b'{"success":false,"errors":[{"message":"Daily neuron limit reached"}]}'),
+            )
+
+        original = image_service.urllib.request.urlopen
+        image_service.urllib.request.urlopen = rate_limited
+        try:
+            data = image_service.CloudflareImageProvider().render_panel({
+                "description": "A lantern appeared", "art_style": "Ink & wash",
+            })
+        finally:
+            image_service.urllib.request.urlopen = original
+
+        self.assertTrue(data.startswith(b"\x89PNG"))
+        self.assertEqual(Image.open(io.BytesIO(data)).size, (960, 640))
+        self.assertIn("/ai/run/", str(captured["url"]))
 
 
 class TalechemyAuthTests(unittest.TestCase):
