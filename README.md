@@ -98,7 +98,7 @@ python flask_app/server.py
 
 New visitors land on `/login`. Try these flows:
 
-1. **Create a profile** — choose *Create profile*, enter a display name, email/handle, and a passphrase (6+ characters). The optional role and bio appear in the profile menu; the default theme follows you into the workspace. Tick *Bring in older local demo worlds* to claim pre-account projects.
+1. **Create a profile** — choose *Create profile* and enter a display name, email/handle, and a passphrase (6+ characters). Expand *Add author role & bio* for optional role, bio, *Remember me*, and *Bring in older local demo worlds*; the selected theme follows you into the workspace.
 2. **Return or switch** — use *Quick switch* to fill in a saved author, then enter that password. *Continue as local demo author* opens a shared demo profile and claims all unowned legacy worlds.
 3. **Check the author name** — the home greeting, sidebar profile, and story/comic export metadata all use the signed-in display name instead of a placeholder.
 4. **Edit the profile** — open the sidebar profile menu to view/edit details, change the password, upload a PNG/JPEG/WebP avatar, or sign out. *Switch author* returns to the gateway.

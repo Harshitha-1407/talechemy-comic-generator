@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=19">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=20">
 </head>
 <body>
   <div class="auth-shell" id="auth-shell">
@@ -18,73 +18,77 @@
     <div class="auth-orb auth-orb-peach" aria-hidden="true"></div>
     <div class="auth-orb auth-orb-mint" aria-hidden="true"></div>
     <button class="auth-theme-toggle" id="auth-theme-toggle" aria-label="Switch color theme" type="button">☾</button>
-    <main class="auth-layout">
+
+    <main class="auth-card" aria-label="Talechemy author gateway">
       <section class="auth-intro" aria-labelledby="auth-intro-title">
         <a class="brand auth-brand" href="/login" aria-label="Talechemy sign in"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20.5 3.5C14 3.8 8.7 5.1 6.1 9.3c-1.3 2.1-.8 4.2.8 5.1 2.1 1.2 4.7-.1 6.3-2.4 1.7-2.5 3.1-5.2 7.3-8.5ZM4 20c3.4-4.7 6.6-7.8 10.3-10.8"/></svg></span><span>talechemy<span class="brand-period">.</span></span></a>
-        <span class="section-kicker">WELCOME BACK, AUTHOR</span>
-        <h1 id="auth-intro-title">Your story sanctuary is waiting.</h1>
-        <p>Sign in to return to your worlds, characters, manuscripts, and comic panels. Everything stays on this device in a private SQLite workspace.</p>
-        <div class="auth-feature-list">
-          <div class="auth-feature"><span class="auth-feature-icon lav">✦</span><div><strong>One author, one library</strong><small>Your saved worlds and preferences follow your profile.</small></div></div>
-          <div class="auth-feature"><span class="auth-feature-icon peach">✎</span><div><strong>Made for human authorship</strong><small>Local ideas and illustrations never overwrite your words.</small></div></div>
-          <div class="auth-feature"><span class="auth-feature-icon mint">◈</span><div><strong>Pastel Zen focus</strong><small>A calm, readable space for drafting and drawing.</small></div></div>
+        <span class="auth-kicker">A CALM PLACE TO WRITE</span>
+        <h1 id="auth-intro-title">The human is the author.</h1>
+        <p class="auth-manifesto">AI is the creative collaborator.</p>
+        <p class="auth-intro-note">Worlds, characters, manuscripts, and comic panels stay in a private local workspace on this device. Nothing about your story leaves the browser without your say-so.</p>
+        <div class="auth-badges" aria-label="Workspace principles">
+          <span class="auth-badge lav">Local by design</span>
+          <span class="auth-badge peach">Pastel Zen focus</span>
+          <span class="auth-badge mint">You stay in control</span>
         </div>
+        <div class="auth-intro-foot"><span aria-hidden="true">✦</span> Your library follows your author profile.</div>
       </section>
 
-      <section class="auth-card" aria-labelledby="auth-card-title">
+      <section class="auth-panel" aria-labelledby="auth-mode-title">
         <div class="auth-card-head">
-          <div>
-            <span class="section-kicker" id="auth-card-title">AUTHOR GATEWAY</span>
-            <h2 id="auth-mode-title">Sign in to Talechemy</h2>
-            <p id="auth-mode-copy">Enter your details or continue with the local demo author.</p>
-          </div>
+          <span class="auth-kicker">AUTHOR GATEWAY</span>
+          <h2 id="auth-mode-title">Sign in to Talechemy</h2>
+          <p id="auth-mode-copy">Enter your details or continue with the local demo author.</p>
         </div>
+
         <div class="auth-tabs" role="tablist" aria-label="Account mode">
           <button class="auth-tab active" data-auth-mode="signin" role="tab" aria-selected="true" type="button">Sign in</button>
           <button class="auth-tab" data-auth-mode="signup" role="tab" aria-selected="false" type="button">Create profile</button>
         </div>
+
         <form class="auth-form" id="auth-form" novalidate>
-          <label class="field auth-field" id="display-name-field" hidden>
+          <label class="auth-field" id="display-name-field" hidden>
             <span>Author / display name</span>
             <input id="display-name" name="display_name" autocomplete="name" maxlength="80" placeholder="e.g. Mara Ellery">
           </label>
-          <label class="field auth-field">
+          <label class="auth-field">
             <span>Email or handle</span>
             <input id="identity" name="identity" autocomplete="username" maxlength="160" required placeholder="you@example.com or your-handle">
           </label>
-          <label class="field auth-field">
+          <label class="auth-field">
             <span>Password / passphrase</span>
             <input id="password" name="password" type="password" autocomplete="current-password" minlength="6" maxlength="200" required placeholder="At least 6 characters">
           </label>
-          <div class="auth-signup-extras" id="signup-extras" hidden>
-            <label class="field auth-field">
-              <span>Author role · optional</span>
-              <input id="author-role" name="author_role" maxlength="80" placeholder="Storyteller & Comic Creator">
+
+          <button class="auth-optional-toggle" id="auth-optional-toggle" type="button" aria-expanded="false" aria-controls="auth-optional-fields" hidden>
+            <span aria-hidden="true">＋</span> Add author role &amp; bio <small>optional</small>
+          </button>
+          <div class="auth-optional-grid" id="auth-optional-fields" hidden>
+            <label class="auth-field">
+              <span>Author role</span>
+              <input id="author-role" name="author_role" maxlength="80" placeholder="Storyteller &amp; comic creator">
             </label>
-            <label class="field auth-field">
-              <span>Short bio · optional</span>
+            <label class="auth-field">
+              <span>Short bio</span>
               <textarea id="bio" name="bio" maxlength="500" rows="2" placeholder="A line about the stories you tell"></textarea>
             </label>
-            <label class="field auth-field">
-              <span>Default theme</span>
-              <select id="default-theme" name="default_theme">
-                <option value="light">Light · Cream</option>
-                <option value="dark">Dark · Midnight</option>
-              </select>
-            </label>
+            <div class="auth-checks auth-checks-wide" id="auth-checks" hidden>
+              <label class="auth-check"><input id="remember" type="checkbox" checked><span>Remember me</span></label>
+              <label class="auth-check"><input id="import-legacy" type="checkbox"><span>Bring in older demo worlds</span></label>
+            </div>
           </div>
-          <div class="auth-checks">
-            <label class="auth-check"><input id="remember" type="checkbox" checked><span>Remember me</span></label>
-            <label class="auth-check"><input id="import-legacy" type="checkbox"><span>Bring in older local demo worlds</span></label>
-          </div>
+          <input id="default-theme" name="default_theme" type="hidden" value="light">
+
           <p class="form-error" id="auth-error" role="alert" hidden></p>
-          <button class="primary-button auth-submit" id="auth-submit" type="submit">Enter workspace</button>
+          <button class="primary-button auth-submit" id="auth-submit" type="submit">Sign in</button>
         </form>
+
         <div class="auth-divider"><span>or</span></div>
         <button class="secondary-button auth-demo" id="demo-button" type="button">Continue as local demo author</button>
+
         {% if profiles %}
-          <section class="auth-profiles" aria-labelledby="auth-profiles-title">
-            <div class="auth-profiles-head"><span class="section-kicker" id="auth-profiles-title">QUICK SWITCH</span><small>Choose an author, then enter their password.</small></div>
+          <section class="auth-profiles" id="auth-profiles" aria-labelledby="auth-profiles-title">
+            <div class="auth-profiles-head"><span class="auth-kicker" id="auth-profiles-title">RETURNING AUTHORS</span><small>Pick a profile, then enter its password.</small></div>
             <div class="auth-profile-list">
               {% for profile in profiles %}
                 <button class="auth-profile-chip" type="button" data-identity="{{ profile.email }}" data-name="{{ profile.display_name }}">
@@ -95,10 +99,9 @@
             </div>
           </section>
         {% endif %}
-        <p class="auth-footnote">Passwords are hashed on the server. Talechemy never sends your story data to an external model.</p>
       </section>
     </main>
   </div>
-  <script src="{{ url_for('static', filename='login.js') }}?v=1" defer></script>
+  <script src="{{ url_for('static', filename='login.js') }}?v=2" defer></script>
 </body>
 </html>

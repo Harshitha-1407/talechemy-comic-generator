@@ -4,7 +4,9 @@ const identityInput = document.getElementById('identity')
 const passwordInput = document.getElementById('password')
 const displayNameInput = document.getElementById('display-name')
 const displayNameField = document.getElementById('display-name-field')
-const signupExtras = document.getElementById('signup-extras')
+const optionalToggle = document.getElementById('auth-optional-toggle')
+const optionalFields = document.getElementById('auth-optional-fields')
+const authChecks = document.getElementById('auth-checks')
 const defaultThemeInput = document.getElementById('default-theme')
 const rememberInput = document.getElementById('remember')
 const legacyInput = document.getElementById('import-legacy')
@@ -40,6 +42,12 @@ function setBusy(button, label, busy) {
   button.disabled = busy
 }
 
+function setOptionalFields(open) {
+  optionalFields.hidden = !open
+  optionalToggle.setAttribute('aria-expanded', String(open))
+  optionalToggle.querySelector('[aria-hidden="true"]').textContent = open ? '−' : '＋'
+}
+
 function setAuthMode(mode) {
   authMode = mode === 'signup' ? 'signup' : 'signin'
   const signup = authMode === 'signup'
@@ -49,13 +57,16 @@ function setAuthMode(mode) {
     tab.setAttribute('aria-selected', String(active))
   })
   displayNameField.hidden = !signup
-  signupExtras.hidden = !signup
+  optionalToggle.hidden = !signup
+  authChecks.hidden = !signup
+  if (!signup) setOptionalFields(false)
   displayNameInput.required = signup
   passwordInput.autocomplete = signup ? 'new-password' : 'current-password'
+  passwordInput.placeholder = signup ? 'At least 6 characters' : 'Your passphrase'
   document.getElementById('auth-mode-title').textContent = signup ? 'Create your author profile' : 'Sign in to Talechemy'
-  document.getElementById('auth-mode-copy').textContent = signup ? 'Your display name appears in greetings and exports.' : 'Enter your details or continue with the local demo author.'
-  setBusy(submitButton, signup ? 'Creating profile…' : 'Signing in…', false)
-  submitButton.textContent = signup ? 'Create author profile' : 'Enter workspace'
+  document.getElementById('auth-mode-copy').textContent = signup ? 'Only a name and sign-in details are required.' : 'Enter your details or continue with the local demo author.'
+  setBusy(submitButton, '', false)
+  submitButton.textContent = signup ? 'Create profile' : 'Sign in'
   delete submitButton.dataset.originalLabel
   showAuthError('')
 }
@@ -84,6 +95,8 @@ function finishSignIn(data) {
 document.querySelectorAll('[data-auth-mode]').forEach((tab) => {
   tab.addEventListener('click', () => setAuthMode(tab.dataset.authMode))
 })
+
+optionalToggle.addEventListener('click', () => setOptionalFields(optionalFields.hidden))
 
 authForm.addEventListener('submit', async (event) => {
   event.preventDefault()
