@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from flask import Flask, abort, jsonify, make_response, redirect, render_template, request, send_file, send_from_directory, session, url_for
+from flask.sessions import SecureCookieSession, SessionInterface
+from itsdangerous import BadSignature, URLSafeSerializer
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -36,7 +38,7 @@ from services.image_service import (  # noqa: E402
     save_portrait as save_portrait_image,
 )
 from services.llm_service import build_context_summary, generate_suggestions as generate_llm_suggestions  # noqa: E402
-from database import connect, init_database  # noqa: E402
+from database import IntegrityError, connect, init_database, using_turso  # noqa: E402
 from ai import TOOLS as AI_TOOLS, generate as generate_suggestions  # noqa: E402
 from illustration import render_panel as render_panel_image, description_from_scene  # noqa: E402
 
@@ -94,7 +96,6 @@ BRAND_LOGO_PATH = ROOT / "static" / "images" / "talechemy-logo.png"
 RELATIONSHIP_DIRECTIONS = {"forward", "backward", "bidirectional"}
 ALLOWED_STATUSES = {"Draft", "Completed", "Archived"}
 MAX_TEXT = 50000
-AVATAR_DIR = ROOT / "static" / "images" / "avatars"
 
 
 @app.context_processor
@@ -159,6 +160,13 @@ def avatar_url(path: str | None) -> str | None:
     if not path:
         return None
     normalized = str(path).replace("\\", "/")
+    if normalized.startswith("db:avatar/"):
+        parts = normalized.split("/")
+        if len(parts) < 2 or not parts[1]:
+            return None
+        version = parts[2] if len(parts) > 2 else ""
+        query = f"?v={version}" if version else ""
+        return f"{url_for('serve_avatar', user_id=parts[1])}{query}"
     if "static/images/avatars/" in normalized:
         return "/static/images/avatars/" + normalized.rsplit("/", 1)[-1]
     if normalized.startswith(("/static/", "/api/")):
@@ -176,6 +184,7 @@ def serialize_user(row: sqlite3.Row) -> dict[str, Any]:
         "default_theme": row["default_theme"],
         "avatar_path": row["avatar_path"],
         "avatar_url": avatar_url(row["avatar_path"]),
+        "last_login_at": row["last_login_at"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -256,11 +265,56 @@ def apply_author_defaults(db: sqlite3.Connection, project_id: str, display_name:
     return settings
 
 
+LOGIN_METHODS = {"password", "register", "demo"}
+
+
+def record_login(
+    db: sqlite3.Connection,
+    *,
+    user_id: str | None,
+    identity: str,
+    method: str,
+    success: bool,
+    timestamp: str | None = None,
+) -> None:
+    """Persist every sign-in attempt and update the author's last login time."""
+
+    if method not in LOGIN_METHODS:
+        raise ValueError(f"Unsupported login method: {method}")
+    created_at = timestamp or now()
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",", 1)[0].strip()
+    db.execute(
+        "INSERT INTO login_events (id, user_id, identity, method, success, ip_address, user_agent, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            new_id(),
+            user_id,
+            identity[:160],
+            method,
+            1 if success else 0,
+            (forwarded or request.remote_addr or "")[:64],
+            request.headers.get("User-Agent", "")[:256],
+            created_at,
+        ),
+    )
+    if success and user_id:
+        db.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (created_at, user_id))
+
+
 def sign_in_session(user_id: str, project_id: str, remember: bool) -> None:
+    previous_session_id = getattr(session, "sid", None)
     session.clear()
+    if previous_session_id:
+        # Rotate the server-side session id on sign-in to prevent fixation, and
+        # remove the anonymous/pre-login session row.
+        with connect(app.config["DATABASE"]) as db:
+            db.execute("DELETE FROM auth_sessions WHERE id = ?", (previous_session_id,))
+        if hasattr(session, "sid"):
+            del session.sid
     session["user_id"] = str(user_id)
     session["project_id"] = str(project_id)
     session.permanent = bool(remember)
+    session.modified = True
 
 
 def json_body() -> dict[str, Any]:
@@ -294,6 +348,117 @@ def parse_json(value: str | None, fallback: Any) -> Any:
         return fallback
 
 
+class SQLiteSessionInterface(SessionInterface):
+    """Keep session data in SQLite so sign-ins survive server restarts.
+
+    The browser cookie only carries a signed, random session id. All author and
+    project state lives in the ``auth_sessions`` table.
+    """
+
+    SALT = "talechemy.session"
+
+    def _serializer(self, app: Flask) -> URLSafeSerializer:
+        return URLSafeSerializer(app.config["SECRET_KEY"], salt=self.SALT)
+
+    def _connect(self, app: Flask):
+        return connect(app.config["DATABASE"])
+
+    def open_session(self, app: Flask, request) -> SecureCookieSession:
+        raw = request.cookies.get(self.get_cookie_name(app))
+        if not raw:
+            return SecureCookieSession()
+        try:
+            session_id = self._serializer(app).loads(raw)
+        except BadSignature:
+            return SecureCookieSession()
+        if not isinstance(session_id, str) or not session_id:
+            return SecureCookieSession()
+        with self._connect(app) as db:
+            row = db.execute(
+                "SELECT data_json, permanent, expires_at FROM auth_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return SecureCookieSession()
+            if row["expires_at"] and row["expires_at"] <= now():
+                db.execute("DELETE FROM auth_sessions WHERE id = ?", (session_id,))
+                return SecureCookieSession()
+        stored = parse_json(row["data_json"], {})
+        session = SecureCookieSession(stored if isinstance(stored, dict) else {})
+        session.permanent = bool(row["permanent"])
+        session.sid = session_id
+        session.modified = False
+        return session
+
+    def save_session(self, app: Flask, session: SecureCookieSession, response) -> None:
+        name = self.get_cookie_name(app)
+        domain = self.get_cookie_domain(app)
+        path = self.get_cookie_path(app)
+        secure = self.get_cookie_secure(app)
+        httponly = self.get_cookie_httponly(app)
+        samesite = self.get_cookie_samesite(app)
+        partitioned = self.get_cookie_partitioned(app)
+
+        # Flask keeps the permanent flag inside the session dict, so ignore it
+        # when deciding whether the session still holds real author data.
+        has_payload = any(key != "_permanent" for key in session)
+        if not has_payload:
+            session_id = getattr(session, "sid", None)
+            if session_id:
+                with self._connect(app) as db:
+                    db.execute("DELETE FROM auth_sessions WHERE id = ?", (session_id,))
+            if request.cookies.get(name):
+                response.delete_cookie(name, domain=domain, path=path, secure=secure, httponly=httponly, samesite=samesite, partitioned=partitioned)
+            return
+
+        session_id = getattr(session, "sid", None)
+        is_new = not session_id
+        if session_id and not session.modified:
+            return
+        if is_new:
+            session_id = secrets.token_urlsafe(32)
+
+        permanent = bool(session.permanent)
+        expires = self.get_expiration_time(app, session)
+        timestamp = now()
+        forwarded = request.headers.get("X-Forwarded-For", "").split(",", 1)[0].strip()
+        with self._connect(app) as db:
+            db.execute(
+                "INSERT INTO auth_sessions (id, user_id, data_json, permanent, ip_address, user_agent, created_at, updated_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET user_id = excluded.user_id, data_json = excluded.data_json, "
+                "permanent = excluded.permanent, ip_address = excluded.ip_address, user_agent = excluded.user_agent, "
+                "updated_at = excluded.updated_at, expires_at = excluded.expires_at",
+                (
+                    session_id,
+                    session.get("user_id"),
+                    json.dumps(dict(session), ensure_ascii=False),
+                    1 if permanent else 0,
+                    (forwarded or request.remote_addr or "")[:64],
+                    request.headers.get("User-Agent", "")[:256],
+                    timestamp,
+                    timestamp,
+                    expires.isoformat(timespec="microseconds") if expires else None,
+                ),
+            )
+        response.set_cookie(
+            name,
+            self._serializer(app).dumps(session_id),
+            expires=expires if permanent else None,
+            max_age=int(app.permanent_session_lifetime.total_seconds()) if permanent else None,
+            domain=domain,
+            path=path,
+            secure=secure,
+            httponly=httponly,
+            samesite=samesite,
+            partitioned=partitioned,
+        )
+        session.sid = session_id
+
+
+app.session_interface = SQLiteSessionInterface()
+
+
 def scoped_row(table: str, row_id: str) -> sqlite3.Row:
     allowed_tables = {"worlds", "chapters", "scenes", "characters", "relationships", "panels"}
     if table not in allowed_tables:
@@ -313,6 +478,19 @@ def upload_url(upload_id: str | None) -> str | None:
     return f"{url_for('serve_upload', upload_id=upload_id)}?v={upload_id}"
 
 
+def upload_data(upload: sqlite3.Row, project_id: str | None = None) -> bytes | None:
+    """Read an upload from the database, falling back to older local files."""
+
+    stored = upload["data"] if "data" in upload.keys() else None
+    if stored:
+        return bytes(stored)
+    folder = Path(app.config["UPLOAD_FOLDER"]) / (project_id or current_project_id())
+    try:
+        return (folder / upload["stored_name"]).read_bytes()
+    except OSError:
+        return None
+
+
 def store_generated_image(data: bytes, label: str) -> tuple[str, str]:
     """Persist a locally rendered illustration through the normal upload path."""
     if not data or len(data) > 5 * 1024 * 1024:
@@ -321,27 +499,35 @@ def store_generated_image(data: bytes, label: str) -> tuple[str, str]:
     upload_id = new_id()
     stored_name = f"{upload_id}.png"
     folder = Path(app.config["UPLOAD_FOLDER"]) / project_id
-    folder.mkdir(parents=True, exist_ok=True)
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO uploads (id, project_id, stored_name, original_name, content_type, byte_size, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (upload_id, project_id, stored_name, f"{label}.png"[:200], "image/png", len(data), data, now()))
+    # The database is the durable copy. Keep the local file as a cache for
+    # existing deployments, but never let an ephemeral or read-only filesystem
+    # lose a freshly generated image.
     try:
+        folder.mkdir(parents=True, exist_ok=True)
         (folder / stored_name).write_bytes(data)
-        with connect(app.config["DATABASE"]) as db:
-            db.execute("INSERT INTO uploads (id, project_id, stored_name, original_name, content_type, byte_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (upload_id, project_id, stored_name, f"{label}.png"[:200], "image/png", len(data), now()))
-    except Exception:
-        (folder / stored_name).unlink(missing_ok=True)
-        raise
+    except OSError:
+        logger.warning("Could not cache generated image %s on the local filesystem.", stored_name)
     return upload_id, upload_url(upload_id)
 
 
 def publish_generated_image(data: bytes, label: str, folder: Path, filename: str) -> tuple[str, str]:
-    """Write a real local PNG draft and register it as a project-scoped upload."""
+    """Cache a real local PNG draft and register the durable database copy."""
 
-    folder.mkdir(parents=True, exist_ok=True)
     destination = folder / filename
-    destination.write_bytes(data)
+    cached = False
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+        cached = True
+    except OSError:
+        logger.warning("Could not cache generated image %s on the local filesystem.", filename)
     try:
         return store_generated_image(data, label)
     except Exception:
-        destination.unlink(missing_ok=True)
+        if cached:
+            destination.unlink(missing_ok=True)
         raise
 
 
@@ -652,7 +838,7 @@ def public_story_asset(filename: str):
 def health():
     with connect(app.config["DATABASE"]) as db:
         db.execute("SELECT 1").fetchone()
-    return jsonify({"ok": True, "storage": "sqlite"})
+    return jsonify({"ok": True, "storage": "turso" if using_turso() else "sqlite"})
 
 
 @app.get("/login")
@@ -694,6 +880,20 @@ def auth_profiles():
     ])
 
 
+@app.get("/api/auth/logins")
+def auth_login_history():
+    """Return the signed-in author's saved sign-in attempts, newest first."""
+
+    user = current_user(required=True)
+    with connect(app.config["DATABASE"]) as db:
+        rows = db.execute(
+            "SELECT id, identity, method, success, ip_address, user_agent, created_at "
+            "FROM login_events WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 50",
+            (user["id"],),
+        ).fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
 @app.post("/api/auth/register")
 def register():
     body = json_body()
@@ -728,6 +928,7 @@ def register():
             claim_all=import_legacy,
         )
         settings = apply_author_defaults(db, project_id, display_name, default_theme, replace_theme=True)
+        record_login(db, user_id=user_id, identity=identity, method="register", success=True, timestamp=timestamp)
         user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     sign_in_session(user_id, project_id, remember)
     return jsonify(serialize_auth_state(user, project_id, settings)), 201
@@ -740,19 +941,26 @@ def login():
     password = clean_password(body.get("password"))
     remember = clean_remember(body.get("remember"))
     import_legacy = clean_remember(body.get("import_legacy"))
+    timestamp = now()
     with connect(app.config["DATABASE"]) as db:
         user = db.execute("SELECT * FROM users WHERE email = ?", (identity,)).fetchone()
-        if user is None or not check_password_hash(user["password_hash"], password):
-            abort(401, description="Email or handle and password do not match.")
-        user_id = str(user["id"])
-        project_id = claim_legacy_projects(
-            db,
-            user_id,
-            preferred_project_id=session.get("project_id"),
-            claim_all=import_legacy,
-        )
-        settings = apply_author_defaults(db, project_id, user["display_name"], user["default_theme"])
-        user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        authenticated = user is not None and check_password_hash(user["password_hash"], password)
+        if not authenticated:
+            # Save the failed attempt before rejecting it, so the audit trail is complete.
+            record_login(db, user_id=str(user["id"]) if user else None, identity=identity, method="password", success=False, timestamp=timestamp)
+        else:
+            user_id = str(user["id"])
+            project_id = claim_legacy_projects(
+                db,
+                user_id,
+                preferred_project_id=session.get("project_id"),
+                claim_all=import_legacy,
+            )
+            settings = apply_author_defaults(db, project_id, user["display_name"], user["default_theme"])
+            record_login(db, user_id=user_id, identity=identity, method="password", success=True, timestamp=timestamp)
+            user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not authenticated:
+        abort(401, description="Email or handle and password do not match.")
     sign_in_session(user_id, project_id, remember)
     return jsonify(serialize_auth_state(user, project_id, settings))
 
@@ -774,6 +982,7 @@ def demo_sign_in():
             user_id = str(user["id"])
         project_id = claim_legacy_projects(db, user_id, preferred_project_id=session.get("project_id"), claim_all=True)
         settings = apply_author_defaults(db, project_id, DEMO_DISPLAY_NAME, "light")
+        record_login(db, user_id=user_id, identity=DEMO_IDENTITY, method="demo", success=True, timestamp=timestamp)
         user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     sign_in_session(user_id, project_id, remember if remember else True)
     return jsonify(serialize_auth_state(user, project_id, settings))
@@ -782,7 +991,6 @@ def demo_sign_in():
 @app.post("/api/auth/logout")
 def logout():
     session.clear()
-    session.permanent = False
     return jsonify({"ok": True, "authenticated": False})
 
 
@@ -844,6 +1052,15 @@ def update_profile():
     return jsonify({"user": serialize_user(user), "settings": settings_for_current, "project": {"id": project_id, "settings": settings_for_current}})
 
 
+@app.get("/api/avatars/<user_id>")
+def serve_avatar(user_id: str):
+    with connect(app.config["DATABASE"]) as db:
+        avatar = db.execute("SELECT content_type, data FROM user_avatars WHERE user_id = ?", (user_id,)).fetchone()
+    if avatar is None or not avatar["data"]:
+        abort(404, description="Avatar not found.")
+    return send_file(io.BytesIO(avatar["data"]), mimetype=avatar["content_type"] or "image/png", max_age=3600)
+
+
 @app.post("/api/auth/avatar")
 def update_avatar():
     user = current_user(required=True)
@@ -867,16 +1084,18 @@ def update_avatar():
     if max(width, height) > 1200:
         abort(400, description="Avatar images must be 1200 pixels or smaller.")
     extension = "png" if match.group(1) == "png" else ("jpg" if match.group(1) in {"jpeg", "jpg"} else "webp")
-    AVATAR_DIR.mkdir(parents=True, exist_ok=True)
-    filename = f"{user['id']}-{new_id()[:10]}.{extension}"
-    (AVATAR_DIR / filename).write_bytes(raw)
-    relative_path = f"flask_app/static/images/avatars/{filename}"
-    previous = user["avatar_path"]
+    content_type = "image/png" if extension == "png" else ("image/jpeg" if extension == "jpg" else "image/webp")
+    version = new_id()[:10]
+    marker = f"db:avatar/{user['id']}/{version}"
+    timestamp = now()
     with connect(app.config["DATABASE"]) as db:
-        db.execute("UPDATE users SET avatar_path = ?, updated_at = ? WHERE id = ?", (relative_path, now(), user["id"]))
+        db.execute(
+            "INSERT INTO user_avatars (user_id, content_type, data, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET content_type = excluded.content_type, data = excluded.data, updated_at = excluded.updated_at",
+            (user["id"], content_type, raw, timestamp),
+        )
+        db.execute("UPDATE users SET avatar_path = ?, updated_at = ? WHERE id = ?", (marker, timestamp, user["id"]))
         user = db.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
-    if previous and "static/images/avatars/" in str(previous):
-        (AVATAR_DIR / str(previous).rsplit("/", 1)[-1]).unlink(missing_ok=True)
     return jsonify({"user": serialize_user(user), "avatar_url": avatar_url(user["avatar_path"])})
 
 
@@ -1385,7 +1604,7 @@ def world_relationships(world_id: str):
         timestamp = now()
         try:
             db.execute("INSERT INTO relationships (id, project_id, world_id, from_character_id, to_character_id, relationship_type, notes, progression_json, direction, strength, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (relationship_id, project_id, world_id, first, second, relationship_type, notes, json.dumps(progression, ensure_ascii=False), direction, strength, color, timestamp, timestamp))
-        except sqlite3.IntegrityError:
+        except IntegrityError:
             abort(409, description="These characters are already connected. Edit the existing relationship instead.")
         update_world_timestamp(db, world_id, project_id, timestamp)
         row = db.execute("SELECT * FROM relationships WHERE id = ? AND project_id = ?", (relationship_id, project_id)).fetchone()
@@ -1596,27 +1815,31 @@ def upload_file():
     upload_id = new_id()
     stored_name = f"{upload_id}{extension}"
     project_folder = Path(app.config["UPLOAD_FOLDER"]) / project_id
-    project_folder.mkdir(parents=True, exist_ok=True)
     destination = project_folder / stored_name
     timestamp = now()
+    with connect(app.config["DATABASE"]) as db:
+        db.execute("INSERT INTO uploads (id, project_id, stored_name, original_name, content_type, byte_size, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (upload_id, project_id, stored_name, safe_name[:200], content_type, len(data), data, timestamp))
+    # Keep a local cache for older deployments; the database row is the
+    # durable source and is what survives a Render restart.
     try:
+        project_folder.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
-        with connect(app.config["DATABASE"]) as db:
-            db.execute("INSERT INTO uploads (id, project_id, stored_name, original_name, content_type, byte_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (upload_id, project_id, stored_name, safe_name[:200], content_type, len(data), timestamp))
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
+    except OSError:
+        logger.warning("Could not cache uploaded image %s on the local filesystem.", stored_name)
     return jsonify({"id": upload_id, "url": upload_url(upload_id), "name": safe_name, "content_type": content_type, "byte_size": len(data)}), 201
 
 
 @app.get("/api/uploads/<upload_id>")
 def serve_upload(upload_id: str):
+    project_id = current_project_id()
     with connect(app.config["DATABASE"]) as db:
-        upload = db.execute("SELECT * FROM uploads WHERE id = ? AND project_id = ?", (upload_id, current_project_id())).fetchone()
+        upload = db.execute("SELECT * FROM uploads WHERE id = ? AND project_id = ?", (upload_id, project_id)).fetchone()
     if upload is None:
         abort(404, description="Image not found in this workspace.")
-    folder = Path(app.config["UPLOAD_FOLDER"]) / current_project_id()
-    return send_from_directory(folder, upload["stored_name"], mimetype=upload["content_type"], conditional=True, max_age=3600)
+    data = upload_data(upload, project_id)
+    if data is None:
+        abort(404, description="Image not found in this workspace.")
+    return send_file(io.BytesIO(data), mimetype=upload["content_type"], conditional=True, max_age=3600)
 
 
 @app.get("/api/panels/<panel_id>/image")
@@ -1624,12 +1847,21 @@ def download_panel_image(panel_id: str):
     panel = scoped_row("panels", panel_id)
     if not panel["image_upload_id"]:
         abort(404, description="This panel has no saved illustration yet. Generate or upload one first.")
+    project_id = current_project_id()
     with connect(app.config["DATABASE"]) as db:
-        upload = db.execute("SELECT * FROM uploads WHERE id = ? AND project_id = ?", (panel["image_upload_id"], current_project_id())).fetchone()
+        upload = db.execute("SELECT * FROM uploads WHERE id = ? AND project_id = ?", (panel["image_upload_id"], project_id)).fetchone()
     if upload is None:
         abort(404, description="Panel illustration not found in this workspace.")
-    folder = Path(app.config["UPLOAD_FOLDER"]) / current_project_id()
-    return send_from_directory(folder, upload["stored_name"], mimetype=upload["content_type"], as_attachment=True, download_name=f"talechemy-panel-{panel['position'] + 1}.png")
+    data = upload_data(upload, project_id)
+    if data is None:
+        abort(404, description="Panel illustration not found in this workspace.")
+    return send_file(
+        io.BytesIO(data),
+        mimetype=upload["content_type"],
+        as_attachment=True,
+        download_name=f"talechemy-panel-{panel['position'] + 1}.png",
+        max_age=3600,
+    )
 
 
 @app.get("/api/worlds/<world_id>/insights")
@@ -2207,11 +2439,10 @@ def export_comic_pdf(world_id: str):
         story.append(Paragraph(f"{escape(panel['scene_title'])} · Panel {panel['position'] + 1}", styles["Heading2"]))
         if panel["image_upload_id"]:
             with connect(app.config["DATABASE"]) as db:
-                image_row = db.execute("SELECT stored_name FROM uploads WHERE id = ? AND project_id = ?", (panel["image_upload_id"], project_id)).fetchone()
-            if image_row:
-                image_path = Path(app.config["UPLOAD_FOLDER"]) / project_id / image_row["stored_name"]
-                if image_path.is_file():
-                    story.append(PdfImage(str(image_path), width=6.2 * inch, height=3.6 * inch, kind="proportional"))
+                image_row = db.execute("SELECT stored_name, content_type, data FROM uploads WHERE id = ? AND project_id = ?", (panel["image_upload_id"], project_id)).fetchone()
+            image_bytes = upload_data(image_row, project_id) if image_row else None
+            if image_bytes:
+                story.append(PdfImage(io.BytesIO(image_bytes), width=6.2 * inch, height=3.6 * inch, kind="proportional"))
         story.append(Paragraph(escape(panel["description"] or "Illustration not added yet."), styles["BodyText"]))
         details = []
         if panel["setting"]:

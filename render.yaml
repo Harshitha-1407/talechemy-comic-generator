@@ -16,5 +16,11 @@ services:
         value: "0"
       - key: FLASK_SECRET_KEY
         generateValue: true
+      # Set these in the Render dashboard after creating the free Turso
+      # database. Without them the service falls back to ephemeral local SQLite.
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
       - key: IMAGE_PROVIDER
         value: mock

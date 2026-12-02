@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import database
+import sync_to_turso
 from database import init_database
 from illustration import render_panel
 from PIL import Image
@@ -203,6 +204,48 @@ class TalechemyApiTests(unittest.TestCase):
         metrics = self.client.get("/api/study/metrics").get_json()
         actions = {event["action"] for event in metrics["events"] if event["feature"] == "ai"}
         self.assertTrue({"request", "regenerate", "accepted"}.issubset(actions))
+
+    def test_uploaded_images_are_served_from_the_database_after_local_files_vanish(self):
+        image = io.BytesIO()
+        Image.new("RGB", (4, 4), "#c9d8ff").save(image, format="PNG")
+        image.seek(0)
+        upload = self.client.post("/api/uploads", data={"file": (image, "durable.png")}, content_type="multipart/form-data")
+        self.assertEqual(upload.status_code, 201, upload.get_json())
+        saved = upload.get_json()
+        with database.connect(app.config["DATABASE"]) as db:
+            row = db.execute("SELECT stored_name, data, byte_size FROM uploads WHERE id = ?", (saved["id"],)).fetchone()
+        self.assertEqual(row["byte_size"], len(row["data"]))
+        local_path = Path(app.config["UPLOAD_FOLDER"]) / self.project_id / row["stored_name"]
+        self.assertTrue(local_path.is_file())
+        local_path.unlink()
+
+        served = self.client.get(saved["url"])
+        self.assertEqual(served.status_code, 200)
+        self.assertEqual(served.mimetype, "image/png")
+        self.assertEqual(served.data, bytes(row["data"]))
+        served.close()
+
+    def test_generated_panel_images_survive_losing_the_local_upload_cache(self):
+        world = self.create_world()
+        scene_id = world["chapters"][0]["scenes"][0]["id"]
+        self.client.patch(f"/api/scenes/{scene_id}", json={"content": "A lantern woke in the dark."})
+        generated = self.client.post(f"/api/scenes/{scene_id}/panels/generate", json={"count": 1})
+        self.assertEqual(generated.status_code, 201, generated.get_json())
+        panel = generated.get_json()[0]
+        with database.connect(app.config["DATABASE"]) as db:
+            row = db.execute("SELECT stored_name, data FROM uploads WHERE id = (SELECT image_upload_id FROM panels WHERE id = ?)", (panel["id"],)).fetchone()
+        self.assertTrue(row["data"])
+        local_path = Path(app.config["UPLOAD_FOLDER"]) / self.project_id / row["stored_name"]
+        local_path.unlink(missing_ok=True)
+
+        inline = self.client.get(panel["image_url"])
+        self.assertEqual(inline.status_code, 200)
+        self.assertEqual(inline.data, bytes(row["data"]))
+        inline.close()
+        download = self.client.get(f"/api/panels/{panel['id']}/image")
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.data, bytes(row["data"]))
+        download.close()
 
     def test_panel_generation_regeneration_and_image_export(self):
         world = self.create_world()
@@ -915,6 +958,66 @@ class TalechemyAuthTests(unittest.TestCase):
         self.assertEqual(signed_in.get_json()["project"]["id"], registered["project"]["id"])
         self.assertEqual(self.client.get("/api/auth/status").get_json()["user"]["id"], registered["user"]["id"])
 
+    def test_every_login_is_saved_with_audit_details(self):
+        registered = self.register(self.client).get_json()
+        user_id = registered["user"]["id"]
+        self.assertIsNotNone(registered["user"]["last_login_at"])
+
+        self.assertEqual(self.client.post("/api/auth/logout", json={}).status_code, 200)
+        wrong = self.client.post("/api/auth/login", json={"identity": "author@example.com", "password": "wrong-password"})
+        self.assertEqual(wrong.status_code, 401, wrong.get_json())
+        signed_in = self.client.post("/api/auth/login", json={"identity": "AUTHOR@example.com", "password": "correct-horse"})
+        self.assertEqual(signed_in.status_code, 200, signed_in.get_json())
+        newest_login = signed_in.get_json()["user"]["last_login_at"]
+
+        history = self.client.get("/api/auth/logins")
+        self.assertEqual(history.status_code, 200, history.get_json())
+        events = history.get_json()
+        self.assertEqual([(event["method"], event["success"]) for event in events], [("password", 1), ("password", 0), ("register", 1)])
+        self.assertTrue(all(event["identity"] for event in events))
+        self.assertEqual(events[0]["created_at"], newest_login)
+
+        with database.connect(app.config["DATABASE"]) as db:
+            stored = db.execute("SELECT user_id, success FROM login_events WHERE user_id = ? ORDER BY created_at DESC, rowid DESC", (user_id,)).fetchall()
+            author = db.execute("SELECT last_login_at FROM users WHERE id = ?", (user_id,)).fetchone()
+        self.assertEqual(len(stored), 3)
+        self.assertEqual(stored[0]["user_id"], user_id)
+        self.assertEqual(author["last_login_at"], newest_login)
+
+        self.assertEqual(self.client.post("/api/auth/logout", json={}).status_code, 200)
+        demo = self.client.post("/api/auth/demo", json={"remember": True})
+        self.assertEqual(demo.status_code, 200, demo.get_json())
+        with database.connect(app.config["DATABASE"]) as db:
+            demo_event = db.execute("SELECT method, success FROM login_events WHERE user_id = ? ORDER BY rowid DESC LIMIT 1", (demo.get_json()["user"]["id"],)).fetchone()
+        self.assertEqual((demo_event["method"], demo_event["success"]), ("demo", 1))
+
+    def test_sessions_are_server_side_and_survive_a_restart(self):
+        registered = self.register(self.client).get_json()
+        user_id = registered["user"]["id"]
+        cookie = self.client.get_cookie("session")
+        self.assertIsNotNone(cookie)
+        self.assertNotIn(user_id, cookie.value)
+
+        with database.connect(app.config["DATABASE"]) as db:
+            stored = db.execute("SELECT data_json, permanent FROM auth_sessions").fetchall()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["permanent"], 1)
+        self.assertIn(user_id, stored[0]["data_json"])
+
+        # A fresh client only has the browser cookie, like a restarted server.
+        restarted = app.test_client()
+        restarted.set_cookie("session", cookie.value, domain="localhost")
+        status = restarted.get("/api/auth/status")
+        self.assertEqual(status.status_code, 200)
+        self.assertTrue(status.get_json()["authenticated"])
+        self.assertEqual(status.get_json()["user"]["id"], user_id)
+
+        self.assertEqual(restarted.post("/api/auth/logout", json={}).status_code, 200)
+        with database.connect(app.config["DATABASE"]) as db:
+            remaining = db.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0]
+        self.assertEqual(remaining, 0)
+        self.assertFalse(self.client.get("/api/auth/status").get_json()["authenticated"])
+
     def test_demo_sign_in_claims_legacy_demo_worlds(self):
         legacy = self.client.get("/api/bootstrap").get_json()["project"]["id"]
         world = self.client.post("/api/worlds", json={"title": "Legacy Local World", "genre": "Fantasy"}).get_json()
@@ -962,17 +1065,18 @@ class TalechemyAuthTests(unittest.TestCase):
         avatar = self.client.post("/api/auth/avatar", json={"image": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")})
         self.assertEqual(avatar.status_code, 200, avatar.get_json())
         avatar_url = avatar.get_json()["avatar_url"]
-        self.assertTrue(avatar_url.startswith("/static/images/avatars/"))
-        avatar_path = Path(__file__).resolve().parent / "static" / "images" / "avatars" / avatar_url.rsplit("/", 1)[-1]
-        try:
-            self.assertEqual(self.client.get("/api/bootstrap").get_json()["user"]["avatar_url"], avatar_url)
-            avatar_response = self.client.get(avatar_url)
-            self.assertEqual(avatar_response.status_code, 200)
-            avatar_response.close()
-            invalid = self.client.post("/api/auth/avatar", json={"image": "data:text/plain;base64,eA=="})
-            self.assertEqual(invalid.status_code, 400, invalid.get_json())
-        finally:
-            avatar_path.unlink(missing_ok=True)
+        self.assertTrue(avatar_url.startswith(f"/api/avatars/{registered['user']['id']}"))
+        self.assertEqual(self.client.get("/api/bootstrap").get_json()["user"]["avatar_url"], avatar_url)
+        avatar_response = self.client.get(avatar_url)
+        self.assertEqual(avatar_response.status_code, 200)
+        self.assertEqual(avatar_response.data, buffer.getvalue())
+        avatar_response.close()
+        with database.connect(app.config["DATABASE"]) as db:
+            stored_avatar = db.execute("SELECT content_type, data FROM user_avatars WHERE user_id = ?", (registered["user"]["id"],)).fetchone()
+        self.assertEqual(stored_avatar["content_type"], "image/png")
+        self.assertEqual(bytes(stored_avatar["data"]), buffer.getvalue())
+        invalid = self.client.post("/api/auth/avatar", json={"image": "data:text/plain;base64,eA=="})
+        self.assertEqual(invalid.status_code, 400, invalid.get_json())
 
     def test_project_ownership_isolated_between_authors(self):
         client_a = app.test_client()
@@ -1007,6 +1111,113 @@ class TalechemyAuthTests(unittest.TestCase):
             self.assertEqual(visitor.get("/api/settings").status_code, 401)
         finally:
             app.config["TESTING"] = previous
+
+
+class TalechemyTursoSyncTests(unittest.TestCase):
+    def test_sync_copies_local_files_and_can_be_repeated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.sqlite3"
+            target = root / "target.sqlite3"
+            upload_root = root / "uploads"
+            init_database(source)
+            init_database(target)
+
+            image = b"\x89PNG\r\n\x1a\nlegacy-image"
+            stored = upload_root / "project-1" / "upload-1.png"
+            stored.parent.mkdir(parents=True)
+            stored.write_bytes(image)
+            with sqlite3.connect(source) as db:
+                db.execute(
+                    "INSERT INTO users (id, display_name, email, password_hash, created_at, updated_at) "
+                    "VALUES ('user-1', 'Mara', 'mara@example.com', 'hash', 'now', 'now')"
+                )
+                db.execute(
+                    "INSERT INTO projects (id, user_id, name, created_at, updated_at) "
+                    "VALUES ('project-1', 'user-1', 'Workspace', 'now', 'now')"
+                )
+                db.execute(
+                    "INSERT INTO uploads (id, project_id, stored_name, original_name, content_type, byte_size, created_at) "
+                    "VALUES ('upload-1', 'project-1', 'upload-1.png', 'upload.png', 'image/png', ?, 'now')",
+                    (len(image),),
+                )
+                db.execute(
+                    "INSERT INTO worlds (id, project_id, title, cover_upload_id, created_at, updated_at) "
+                    "VALUES ('world-1', 'project-1', 'Mara''s World', 'upload-1', 'now', 'now')"
+                )
+
+            with database.connect(target) as remote:
+                copied = sync_to_turso.sync_database(source, remote, upload_root)
+            self.assertEqual(copied["uploads"], 1)
+            with database.connect(target) as db:
+                copied_upload = db.execute("SELECT data FROM uploads WHERE id = 'upload-1'").fetchone()
+                copied_world = db.execute("SELECT title FROM worlds WHERE id = 'world-1'").fetchone()
+            self.assertEqual(bytes(copied_upload["data"]), image)
+            self.assertEqual(copied_world["title"], "Mara's World")
+
+            with sqlite3.connect(source) as db:
+                db.execute("UPDATE users SET display_name = 'Mara Venn' WHERE id = 'user-1'")
+            with database.connect(target) as remote:
+                sync_to_turso.sync_database(source, remote, upload_root)
+            with database.connect(target) as db:
+                rows = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                renamed = db.execute("SELECT display_name FROM users WHERE id = 'user-1'").fetchone()
+            self.assertEqual(rows, 1)
+            self.assertEqual(renamed["display_name"], "Mara Venn")
+
+
+class TalechemyDatabaseBackendTests(unittest.TestCase):
+    def test_turso_connection_is_selected_only_when_configured(self):
+        class FakeConnection:
+            def __init__(self):
+                self.row_factory = None
+                self.statements = []
+                self.commits = 0
+                self.closes = 0
+
+            def execute(self, statement, parameters=()):
+                self.statements.append(statement)
+                return mock.Mock(fetchone=lambda: None)
+
+            def commit(self):
+                self.commits += 1
+
+            def rollback(self):
+                raise AssertionError("No rollback expected")
+
+            def close(self):
+                self.closes += 1
+
+        connection = FakeConnection()
+        calls = {}
+
+        def fake_connect(url, *, auth_token=None):
+            calls["url"] = url
+            calls["token"] = auth_token
+            return connection
+
+        fake_driver = mock.Mock(connect=fake_connect)
+        with mock.patch.dict(os.environ, {"TURSO_DATABASE_URL": "libsql://talechemy.turso.io", "TURSO_AUTH_TOKEN": "secret-token"}):
+            with mock.patch.object(database, "turso_serverless", fake_driver):
+                with database.connect("/tmp/ignored.sqlite3") as db:
+                    self.assertIs(db, connection)
+        self.assertEqual(calls, {"url": "libsql://talechemy.turso.io", "token": "secret-token"})
+        self.assertIs(connection.row_factory, database._remote_row_factory)
+        self.assertIn("PRAGMA foreign_keys = ON", connection.statements)
+        self.assertEqual((connection.commits, connection.closes), (1, 1))
+
+    def test_remote_rows_support_names_indexes_and_dict_conversion(self):
+        class FakeRow:
+            def keys(self):
+                return ["id", "name", "count"]
+
+            def __iter__(self):
+                return iter(("row-1", "Mara", 4))
+
+        row = database._remote_row_factory(mock.Mock(description=None), FakeRow())
+        self.assertEqual(row["id"], "row-1")
+        self.assertEqual(row[1], "Mara")
+        self.assertEqual(dict(row), {"id": "row-1", "name": "Mara", "count": 4})
 
 
 if __name__ == "__main__":

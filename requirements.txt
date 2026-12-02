@@ -3,3 +3,4 @@ reportlab>=4.4,<6
 Pillow>=10.0,<13
 flask-cors>=5.0,<7
 gunicorn>=22,<24
+turso-serverless>=0.1.0,<0.2

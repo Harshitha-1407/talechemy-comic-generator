@@ -130,6 +130,12 @@ export async function fetchApi<T = any>(path: string, options: RequestInit = {})
   const body = isJson ? await response.json() : await response.text()
 
   if (!response.ok) {
+    // A 401 means the Flask session is missing or expired, not that the
+    // backend is down. Send the author to the sign-in page instead of
+    // showing a misleading "Backend offline" state.
+    if (response.status === 401 && typeof window !== 'undefined' && window.location.pathname !== '/login') {
+      window.location.assign('/login')
+    }
     const errorMsg = body && typeof body === 'object' ? body.error || 'Request failed' : String(body) || 'Request failed'
     throw new Error(errorMsg)
   }

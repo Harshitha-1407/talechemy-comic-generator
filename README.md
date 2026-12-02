@@ -1,113 +1,130 @@
 # Talechemy
 
-A human-led story and comic workspace built with Python, Flask, SQLite, and plain HTML/CSS/JS. The Flask UI at `http://localhost:5000` is the primary experience for the local generation tools. The Next.js app is left unchanged and remains an optional API client.
+Talechemy is a calm, project-based story and comic creation workspace. Create worlds, develop characters and relationships, write manuscript scenes, generate comic panel breakdowns, and review writing activity.
 
-## What works now
+**Live deployment:** Render
 
-1. **Foundation:** Flask routes, additive SQLite migrations, signed workspace sessions, project-scoped queries, validated uploads, and export endpoints.
-2. **Creative workspace:** World CRUD, character dossiers, relationship map, manuscript autosave/history, and scene-linked comic panels.
-3. **Review and study:** Content-derived insights, story/comic PDF exports, preferences, writing activity, ratings, and CSV study export.
-4. **Image generation:** Offline deterministic PNG drafts by default, with optional backend-only Cloudflare Workers AI Flux portraits and comic panels. Provider keys never reach the browser.
+The deployed app is a single Flask web service. Flask serves the Talechemy interface, authentication pages, workspace API, uploads, exports, and image generation.
 
-## Local run (Flask UI)
+An additional Next.js interface is included in this repository, but the Render deployment uses the Flask application described below.
 
-Requires Python 3.10+ (tested on 3.10.11).
+## Features
+
+- **World studio:** Create, duplicate, archive, complete, rename, and delete worlds.
+- **Characters:** Build character profiles with personality details and layered visual references.
+- **Manuscript:** Organize chapters and scenes with autosave and version history.
+- **Comic studio:** Create panel sequences, edit shot details, reorder frames, add cast references, and generate or upload artwork.
+- **The Muse:** Request deterministic local writing suggestions for brainstorming, plotting, dialogue, rewrites, summaries, and character or relationship development.
+- **Insights:** Review word counts, writing activity, and story/comic export options.
+- **Export:** Download stories as Markdown, text, or PDF, and export a story plus comic panels as PDF.
+- **Author profiles:** Register or sign in, switch authors, change profile details and theme, upload an avatar, and keep project data associated with the signed-in account.
+
+## App architecture
+
+| Part | Technology | Purpose |
+| --- | --- | --- |
+| Frontend | Server-rendered Flask templates, HTML, CSS, and JavaScript | Live Render interface and interaction |
+| Optional frontend | Next.js 16, React 19, TypeScript, Tailwind CSS | Separate API-client interface |
+| Backend | Python 3, Flask | Authentication, REST API, and file serving |
+| Data | SQLite locally, Turso (libSQL) in production | Worlds, chapters, scenes, characters, panels, images, study events, and author profiles |
+| Image output | Pillow | Offline PNG portrait and comic panel drafts |
+| PDF export | ReportLab | Story and comic PDF exports |
+| Deployment | Render Web Service | Full Flask app hosting |
+
+On Render, the app and API share the same origin. Open `/login` to sign in and `/api/health` to verify the service.
+
+The optional Next.js API client sends same-origin requests under `/api`. Locally, `next.config.mjs` rewrites those requests to `http://127.0.0.1:5000`.
+
+## Live deployment
+
+- **Platform:** Render
+- **Repository:** https://github.com/Harshitha-1407/talechemy-comic-generator
+- **App:** `https://<your-render-service>.onrender.com`
+- **Health check:** `https://<your-render-service>.onrender.com/api/health`
+- **Sign-in:** `https://<your-render-service>.onrender.com/login`
+
+The included `render.yaml` deploys the Flask app as a Python web service with these settings:
+
+- Build command: `pip install -r requirements.txt`
+- Start command: `gunicorn --chdir flask_app server:app --bind 0.0.0.0:$PORT`
+- Health check: `/api/health` (reports `"storage": "turso"` or `"sqlite"`)
+- Flask environment: production
+- Default image provider: local mock generation
+
+Because the Render free instance has an ephemeral filesystem, production data is stored in a free Turso database. Set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` in the Render dashboard; without them the service falls back to local SQLite and loses data on restart. See [Environment and storage](#environment-and-storage) for setup.
+
+## Run locally
+
+### 1. Start the Flask API
+
+Use Python 3.10 or newer.
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+```
+
+Activate the environment:
+
+```bash
+# Windows
+.venv\Scripts\activate
+
+# macOS/Linux
+source .venv/bin/activate
+```
+
+Install and start the backend:
+
+```bash
 python -m pip install -r requirements.txt
 python flask_app/server.py
 ```
 
-Open `http://localhost:5000`. Check health at `http://localhost:5000/api/health`.
+The API is available at `http://127.0.0.1:5000`; the health check is `http://127.0.0.1:5000/api/health`.
+
+### 2. Start the Next.js interface
+
+In a second terminal:
+
+```bash
+pnpm install
+pnpm dev
+```
+
+Open `http://localhost:3000`. If no author session is active, the interface redirects to `/login`, which is proxied to the Flask sign-in page.
+
+The Next.js development server forwards `/api`, `/uploads`, `/assets`, `/static`, and the Flask auth pages to the local Flask server through `next.config.mjs`. Set `TALECHEMY_BACKEND_URL` to point at a different backend (defaults to `http://127.0.0.1:5000`).
 
 Optional demo data:
 
 ```bash
-python flask_app/seed.py
+pnpm seed
+# or: python flask_app/seed.py
 ```
 
-SQLite data, the signed session key, and uploaded images live under `flask_app/instance/` and are excluded from Git. Generated drafts are written as real files to:
+## Author sign-in
 
-- `flask_app/static/images/characters/` — generated and canvas-drawn portraits
-- `generated/comics/` — generated panel drafts
+The workspace is gated by an author profile. Sign-in and profile routes include:
 
-Both folders include a `.gitkeep`; the generated PNGs themselves are ignored.
+- `/login`
+- `/api/auth/status`
+- `/api/auth/logins`
+- `/register`
+- `/profiles`
+- `/demo`
+- `/logout`
+- `/profile`
+- `/avatar`
 
-To use the official brand mark, place your PNG at `flask_app/static/images/talechemy-logo.png`. When present it replaces the inline sidebar/login mark and favicon with a crisp, contained image; until then the built-in Pastel Zen mark stays visible. The asset is not committed here.
+Passwords are stored as salted Werkzeug password hashes. Sessions are stored server-side in the `auth_sessions` table, and the browser cookie only carries a signed, random session id. This keeps authors signed in when the Flask process restarts.
 
-To use another database path, set `TALECHEMY_DATABASE`. Set `FLASK_SECRET_KEY` to a stable, private value when hosting beyond local development.
+Every sign-in attempt is saved to the `login_events` table, including failed password attempts, with the identity used, method (`register`, `password`, or `demo`), success flag, IP address, user agent, and timestamp. Successful sign-ins also update `users.last_login_at`. Signed-in authors can read their 50 most recent attempts from `GET /api/auth/logins`.
 
-## Deploy to Render
+## Image generation
 
-The Flask app is the service to deploy; the Next.js project stays unchanged. The included `render.yaml` is a Render Blueprint pinned to the `main` branch, so deploy from `main` (or change `branch:` in the Blueprint to the branch you want).
+Image generation is offline by default. The mock provider creates deterministic PNG portraits and comic panels from saved character looks and scene/panel details.
 
-### Option A: Blueprint (recommended)
-
-1. Push this repo to GitHub.
-2. In Render, choose **New → Blueprint** and connect the repository.
-3. Select the `main` branch and apply the Blueprint. Render will create a Python web service with the correct build/start commands and health check.
-4. Add Cloudflare credentials in the Render dashboard as environment variables if you want live images; do not put them in Git.
-
-### Option B: Manual web service
-
-Use **New → Web Service → Python**:
-
-- **Branch:** `main`
-- **Root Directory:** repo root
-- **Build Command:** `pip install -r requirements.txt`
-- **Start Command:** `gunicorn --chdir flask_app server:app --bind 0.0.0.0:$PORT`
-- **Health Check Path:** `/api/health`
-
-Set these environment variables in Render (not in `.env`):
-
-```bash
-FLASK_ENV=production
-FLASK_DEBUG=0
-FLASK_SECRET_KEY=<generated-secret>
-IMAGE_PROVIDER=mock
-```
-
-For Cloudflare generation, change `IMAGE_PROVIDER` to `cloudflare` and add `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_FLUX_MODEL`, `CLOUDFLARE_FLUX_STEPS`, and `CLOUDFLARE_FALLBACK_TO_MOCK` in the Render dashboard. `.env` files are not used on Render.
-
-After deploy, check:
-
-```text
-https://<your-render-url>/api/health
-https://<your-render-url>/login
-https://<your-render-url>/api/generation/modes
-```
-
-Render's free plan has an ephemeral filesystem, so SQLite data, uploads, and generated PNGs reset on redeploy/restart. Set `TALECHEMY_DATABASE=/data/talechemy.sqlite3` with a paid persistent disk if you need database persistence; uploaded/generated image folders still need env overrides before they can live on that disk.
-
-## Offline services
-
-Two swappable service layers own generation:
-
-- `services/llm_service.py` — provider interface, deterministic mock, and explicit real-provider stub.
-- `services/image_service.py` — provider interface, deterministic Pillow renderers, and local file helpers.
-
-`flask_app/ai.py` and `flask_app/illustration.py` are thin compatibility wrappers, so existing routes and tests keep working while the service implementation can change.
-
-### Character Studio
-
-- Edit layered look controls: hairstyle, length, color, eye shape/color, skin tone, facial detail, expression, outfit, accessories, art style, mood, lighting, and camera.
-- **Generate local portrait** renders a PNG from the current layers and saves it as a project-scoped reference.
-- **Draw on canvas** opens an HTML5 painting canvas with brush, eraser, color palette, size, undo, clear, and save. The saved drawing is a real PNG and an upload row.
-- **Lock reference** fixes the current look and portrait for this project. Unlock before changing the look or regenerating.
-
-### Comic Studio
-
-- Build a scene-to-panel breakdown with an adjustable 1–12 panel count.
-- Add, edit, delete, drag-reorder, and switch between Grid and Vertical Webtoon layouts.
-- Each panel stores a `visual_prompt`, setting, action, dialogue/caption overlays, art direction, and cast references.
-- Regenerate one panel at a time with a shimmer state; other panels stay untouched.
-- Every illustration is saved as a real PNG draft rendered from saved notes and character looks by the active provider.
-
-### Cloudflare Workers AI images
-
-Copy `.env.example` to `.env` (Git ignores `.env`) and set backend-only values:
+Cloudflare Workers AI can optionally provide Flux images. Configure it only on the Flask backend:
 
 ```bash
 IMAGE_PROVIDER=cloudflare
@@ -118,68 +135,91 @@ CLOUDFLARE_FLUX_STEPS=4
 CLOUDFLARE_FALLBACK_TO_MOCK=1
 ```
 
-Restart Flask after changing `.env`. `IMAGE_PROVIDER=mock` keeps the original offline renderer; `TALECHEMY_IMAGE_PROVIDER` still works as a legacy override. Steps are clamped to `1–8`. Missing credentials, rate limits, and API/network errors are logged server-side and fall back to the local renderer when `CLOUDFLARE_FALLBACK_TO_MOCK=1`; set it to `0` to return a clear error instead. `/api/generation/modes` reports the effective mode and token-free Cloudflare status.
+Use `IMAGE_PROVIDER=mock` for fully local generation. Never expose provider credentials in Next.js environment variables or browser code.
 
-Prompts are built in `services/image_service.py` from saved character/world/panel data. Portrait prompts include appearance, visual traits, art style, and head/neck/shoulder anatomy phrasing. Panel prompts include action, setting, cast references, art direction, and an explicit instruction to leave dialogue/captions as editable UI overlays. Generated bytes are saved as PNGs in the same local folders and exposed through the existing cache-busted upload URLs; single-panel regeneration still updates only the requested `panel_id`.
+Uploaded images are limited to PNG, JPEG, or WebP and 5 MB per file.
 
-Quick verification:
+## Environment and storage
 
-```bash
-python -m unittest discover -s flask_app -p 'test_*.py'
-curl http://localhost:5000/api/generation/modes
-```
-
-Then generate a character portrait and regenerate one comic panel in the UI; the returned image URLs should change on every generation.
-
-### Other provider modes
-
-The LLM remains offline-only by default. The image provider accepts `cloudflare`, `mock`, the legacy `real` stub, or `none`:
+Useful Flask settings:
 
 ```bash
-TALECHEMY_LLM_PROVIDER=mock
-TALECHEMY_IMAGE_PROVIDER=mock
-TALECHEMY_IMAGE_PROVIDER=none
+FLASK_SECRET_KEY=<stable-private-secret>
+TALECHEMY_DATABASE=/path/to/talechemy.sqlite3
+TURSO_DATABASE_URL=libsql://your-database.turso.io
+TURSO_AUTH_TOKEN=<turso-database-token>
+FLASK_ENV=production
+FLASK_DEBUG=0
+IMAGE_PROVIDER=mock
 ```
 
-Never put provider keys in HTML, JavaScript, SQLite, or Git.
+### Local development
 
-### Privacy and suggestions
+Without `TURSO_DATABASE_URL`, Talechemy uses a local SQLite database at `flask_app/instance/talechemy.sqlite3` (or `TALECHEMY_DATABASE`). Uploaded images, generated panels, and avatars are written to the database and cached under `flask_app/instance/uploads/` for backwards compatibility. The session secret is stored in `flask_app/instance/.session-secret` unless `FLASK_SECRET_KEY` is set.
 
-- AI suggestions are stored in `ai_suggestions` with their decision and never overwrite scene text until an explicit Accept/Edit action; Reject leaves writing untouched.
-- All world, chapter, scene, character, relationship, panel, upload, suggestion, and study queries are scoped to the project ID in the signed browser session.
-- Uploaded images are limited to 5 MB and PNG/JPEG/WebP.
-- Story export supports Markdown, plain text, and PDF. Comic PDF export includes saved panel illustrations, descriptions, and dialogue.
+### Production (Turso)
 
-## Author sign-in
+Render's free filesystem is ephemeral, so the deployed service stores everything in a free [Turso](https://turso.tech) libSQL database: workspace rows, accounts, server-side sessions, login history, uploaded/generated images, and avatars. The filesystem is only used as an optional cache and as a fallback for images saved before the database migration. No paid persistent disk or Postgres instance is required.
 
-The Flask workspace is gated by a local author profile. Start the primary app and open `http://localhost:5000`:
+1. Install the Turso CLI and sign in.
+2. Create a database and copy its URL and a token:
+
+   ```bash
+   turso db create talechemy
+   turso db show talechemy --url
+   turso db tokens create talechemy
+   ```
+
+3. In the Render dashboard, set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` on the web service. `render.yaml` declares both with `sync: false`, so Render prompts for them instead of storing values in the repository.
+4. Keep `FLASK_SECRET_KEY` stable across deploys. Changing it invalidates every signed session cookie and signs authors out.
+5. Redeploy. `GET /api/health` should report `"storage": "turso"`.
+
+The app creates and migrates the remote schema on startup. The schema version is tracked in `app_meta`, so warm starts skip the full migration pass.
+
+### Copy local data into Turso
+
+`flask_app/sync_to_turso.py` copies an existing local workspace (including image files that predate database storage) into Turso. Run it once from the repository root with the Turso variables set:
 
 ```bash
-python flask_app/server.py
+# Windows PowerShell
+$env:TURSO_DATABASE_URL = "libsql://your-database.turso.io"
+$env:TURSO_AUTH_TOKEN = "<turso-database-token>"
+python flask_app/sync_to_turso.py
 ```
 
-New visitors land on `/login`. Try these flows:
+```bash
+# macOS/Linux
+TURSO_DATABASE_URL="libsql://your-database.turso.io" \
+TURSO_AUTH_TOKEN="<turso-database-token>" \
+python flask_app/sync_to_turso.py
+```
 
-1. **Create a profile** — choose *Create profile* and enter a display name, email/handle, and a passphrase (6+ characters). Expand *Add author role & bio* for optional role, bio, *Remember me*, and *Bring in older local demo worlds*; the selected theme follows you into the workspace.
-2. **Return or switch** — use *Quick switch* to fill in a saved author, then enter that password. *Continue as local demo author* opens a shared demo profile and claims all unowned legacy worlds.
-3. **Check the author name** — the home greeting, sidebar profile, and story/comic export metadata all use the signed-in display name instead of a placeholder.
-4. **Edit the profile** — open the sidebar profile menu to view/edit details, change the password, upload a PNG/JPEG/WebP avatar, or sign out. *Switch author* returns to the gateway.
+The script copies tables in foreign-key order, reads missing image bytes from `flask_app/instance/uploads/`, migrates legacy file-based avatars, and upserts rows by primary key. It is safe to run more than once. Set `TALECHEMY_DATABASE` to sync a different local SQLite file.
 
-Accounts live in the SQLite `users` table with salted Werkzeug password hashes (no plaintext). `projects.user_id`, `projects.is_default`, and `user_id` on study/AI rows keep history with the right author; existing files are migrated in place on startup. The Flask session cookie is signed and can be made permanent with *Remember me*. Auth endpoints: `/api/auth/status`, `/profiles`, `/register`, `/login`, `/demo`, `/logout`, `/profile`, `/avatar`.
+### Storage limits
 
-## Tests and checks
+Turso's free tier is sufficient for this app: roughly 3–5 GB of storage, 500 million rows read per month, and 10 million rows written per month, with no credit card. Images are sent base64-encoded over HTTPS, so uploads are limited to the existing 5 MB per-image cap.
+
+## Project scripts
+
+| Command | Purpose |
+| --- | --- |
+| `pnpm dev` | Start the Next.js development server |
+| `pnpm build` | Create a production Next.js build |
+| `pnpm start` | Start the built Next.js app |
+| `pnpm server` | Start the Flask server |
+| `pnpm seed` | Add optional demo data |
+| `python flask_app/sync_to_turso.py` | Copy local SQLite data and image files into Turso |
+
+## Validation
+
+Run the frontend and backend checks from the repository root:
 
 ```bash
 node --check flask_app/static/app.js
 node --check flask_app/static/login.js
-node --check flask_app/static/brand.js
 python -m unittest discover -s flask_app -p 'test_*.py' -v
 python -m compileall -q services flask_app
-```
-
-The Next.js project remains unchanged; its original checks still apply if you work on it:
-
-```bash
 pnpm exec tsc --noEmit
-pnpm exec next build
+pnpm build
 ```

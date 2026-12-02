@@ -9,8 +9,44 @@ CREATE TABLE IF NOT EXISTS users (
     bio TEXT NOT NULL DEFAULT '',
     avatar_path TEXT NOT NULL DEFAULT '',
     default_theme TEXT NOT NULL DEFAULT 'light' CHECK (default_theme IN ('light', 'dark')),
+    last_login_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS login_events (
+    id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    identity TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL DEFAULT 'password' CHECK (method IN ('password', 'register', 'demo')),
+    success INTEGER NOT NULL DEFAULT 1 CHECK (success IN (0, 1)),
+    ip_address TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    data_json TEXT NOT NULL DEFAULT '{}',
+    permanent INTEGER NOT NULL DEFAULT 0 CHECK (permanent IN (0, 1)),
+    ip_address TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS user_avatars (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    content_type TEXT NOT NULL DEFAULT 'image/png',
+    data BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -30,6 +66,7 @@ CREATE TABLE IF NOT EXISTS uploads (
     original_name TEXT NOT NULL,
     content_type TEXT NOT NULL,
     byte_size INTEGER NOT NULL CHECK (byte_size BETWEEN 1 AND 5242880),
+    data BLOB,
     created_at TEXT NOT NULL,
     UNIQUE (id, project_id)
 );
@@ -223,3 +260,7 @@ CREATE INDEX IF NOT EXISTS idx_characters_world_name ON characters(world_id, nam
 CREATE INDEX IF NOT EXISTS idx_relationships_world ON relationships(world_id);
 CREATE INDEX IF NOT EXISTS idx_panels_scene_position ON panels(scene_id, position);
 CREATE INDEX IF NOT EXISTS idx_study_events_project_created ON study_events(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_login_events_user_created ON login_events(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_login_events_created ON login_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
